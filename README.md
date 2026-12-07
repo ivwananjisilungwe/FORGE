@@ -42,7 +42,9 @@ evidence exists.
   forge-intelligence (routes/quota/budgets), forge-verify (plans/evidence/
   gates), forge-interact (projection/watch), forge-bench (B01-B12 corpus
   with live-adapter transport contract), forge-state/forge-authz/
-  forge-skills (checkpoints, advisory authz, skill router).
+  forge-skills (checkpoints, advisory authz, skill router),
+  forge-policy (security profiles, fail-closed dispatch enforcement),
+  forge-secretscan (deterministic local secret scan).
 - tests/ - automated tests (python3 -m unittest discover -s tests) and
   benchmark fixtures B01-B12 with deterministic checks and a fake ACP peer
   for transport-contract tests.
