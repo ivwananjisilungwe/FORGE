@@ -1122,9 +1122,17 @@ def _find_opencode_cli():
     path = os.environ.get("FORGE_OPENCODE_CLI")
     if path and os.path.isfile(path):
         return path
-    hits = sorted(_glob.glob(os.path.expanduser("~/.local/share/rune-opencode/cli/*/opencode-cli")))
-    if hits:
-        return hits[-1]
+    homes = []
+    try:
+        import pwd as _pwd
+        homes.append(_pwd.getpwuid(os.getuid()).pw_dir)
+    except Exception:
+        pass
+    homes.append(os.path.expanduser("~"))
+    for home in homes:
+        hits = sorted(_glob.glob(os.path.join(home, ".local/share/rune-opencode/cli/*/opencode-cli")))
+        if hits:
+            return hits[-1]
     return shutil.which("opencode")
 
 

@@ -419,6 +419,29 @@ class TestInstallerRuntime(RuntimeCase):
         self.assertFalse(os.path.exists(tool))
 
 
+class TestCliDiscovery(RuntimeCase):
+    def test_find_opencode_cli_falls_back_to_passwd_home(self):
+        import glob as _glob
+        import importlib.machinery
+        import pwd as _pwd
+        loader = importlib.machinery.SourceFileLoader("forge_runtime", RUNTIME)
+        mod = loader.load_module()
+        real_home = _pwd.getpwuid(os.getuid()).pw_dir
+        if not _glob.glob(os.path.join(real_home, ".local/share/rune-opencode/cli/*/opencode-cli")):
+            self.skipTest("no bundled CLI under passwd home")
+        old_home = os.environ.get("HOME")
+        old_env = os.environ.pop("FORGE_OPENCODE_CLI", None)
+        os.environ["HOME"] = self.td
+        try:
+            found = mod._find_opencode_cli()
+        finally:
+            if old_home is not None:
+                os.environ["HOME"] = old_home
+            if old_env is not None:
+                os.environ["FORGE_OPENCODE_CLI"] = old_env
+        self.assertTrue(found and os.path.isfile(found), str(found))
+
+
 class TestLiveAcp(RuntimeCase):
     def test_live_acp_prompt_opt_in(self):
         if os.environ.get("FORGE_LIVE_ACP") != "1":
