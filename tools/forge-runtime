@@ -1011,6 +1011,11 @@ class Runtime:
                         if now >= float(rec.get("ready_at_mono", 0)):
                             self._transition(task["id"], "ready", detail="retry wait elapsed")
                 self._propagate_blocks()
+                for task in self.plan["tasks"]:
+                    t = st["tasks"][task["id"]]
+                    if t["status"] == "blocked" and all(
+                            st["tasks"][d]["status"] == "succeeded" for d in task["depends_on"]):
+                        self._transition(task["id"], "ready", detail="prerequisites now succeeded")
                 # fail-fast: cancel everything not running
                 if limits.get("fail_fast"):
                     any_failed = any(t["status"] == "failed" for t in st["tasks"].values())
@@ -1366,13 +1371,17 @@ def main(argv):
         print(__doc__)
         return 0 if argv else 2
     if argv[0] == "--version":
-        ver = "unknown"
-        try:
-            vpath = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "VERSION")
-            with open(vpath, encoding="utf-8") as fh:
-                ver = fh.read().strip()
-        except OSError:
-            pass
+        ver = "0.2.0-alpha.1"
+        here = os.path.dirname(os.path.abspath(__file__))
+        for cand in (os.path.join(os.path.dirname(here), "VERSION"),
+                     os.path.join(here, "VERSION"),
+                     os.path.join(os.path.dirname(os.path.dirname(here)), "VERSION")):
+            try:
+                with open(cand, encoding="utf-8") as fh:
+                    ver = fh.read().strip()
+                break
+            except OSError:
+                continue
         print("forge-runtime " + ver)
         return 0
     cmd = argv[0]

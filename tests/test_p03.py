@@ -308,6 +308,23 @@ class TestRecovery(RuntimeCase):
         with open(os.path.join(self.ws, "count.txt"), encoding="utf-8") as fh:
             self.assertEqual(fh.read().strip(), "2")  # one pre-kill increment + one confirmed rerun
 
+    def test_confirm_resume_unblocks_dependent(self):
+        inc = base_task("inc", action={"kind": "increment_sleep", "path": "count.txt", "seconds": 4})
+        after = base_task("after", depends_on=["inc"])
+        p = plan([inc, after])
+        proc = self._spawn_run(p)
+        self.assertTrue(self._wait_event('"task_id": "inc"'))
+        proc.send_signal(signal.SIGKILL)
+        proc.wait(timeout=30)
+        path = os.path.join(self.td, "plan.json")
+        r = run_cli(["resume", "--plan", path, "--workspace", self.ws, "--state-root", self.state,
+                     "--confirm-task", "inc", "--json"])
+        self.assertEqual(r.returncode, 0, r.stderr + r.stdout)
+        st = self.load_state()
+        self.assertEqual(st["tasks"]["inc"]["status"], "succeeded")
+        self.assertEqual(st["tasks"]["after"]["status"], "succeeded")
+        self.assertTrue(os.path.isfile(os.path.join(self.ws, "after.txt")))
+
     def test_corrupt_checkpoint_refused(self):
         r = self.run_plan(plan([base_task("a")]))
         self.assertEqual(r.returncode, 0, r.stderr)
