@@ -222,3 +222,16 @@ orchestration exists. Preserve project instructions and existing user
 authentication/provider configuration; never silently switch models.
 Slash commands may exist as optional entrypoints but FORGE must never
 require them.
+
+## 11. Runtime-managed workflows (forge-runtime)
+
+For multi-step work with dependencies, parallelism, retries, or resume
+value, use forge-runtime via your shell tool (native ask applies; never
+auto-approve): write a schema_version 1 plan (docs/runtime.md, examples/),
+validate with forge-runtime plan explain, run with forge-runtime run
+--plan <file> --workspace . --state-root .forge/runtime-state, and report
+from forge-runtime status --json. Never claim success on worker text
+alone - acceptance checks decide. Simple tasks stay direct (section 2).
+The runtime enforces policy only for its managed tasks; it is not a
+sandbox. Live-task permission pauses go to the operator
+(forge-runtime approve/reject); never approve them yourself.

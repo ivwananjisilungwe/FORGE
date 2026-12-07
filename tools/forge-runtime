@@ -1,0 +1,1579 @@
+#!/usr/bin/env python3
+"""forge-runtime - bounded workflow coordinator for FORGE (P03).
+
+Validates a versioned JSON plan, selects direct/sequential/concurrent
+strategy, schedules a DAG through fixture or live ACP adapters, enforces
+concurrency/budget/timeout policy, checkpoints durable state, and records
+bounded structured events. Runtime-managed tasks only; not a sandbox and
+not a daemon. Native OpenCode permissions still apply to live tasks.
+
+Exit codes: 0 ok, 1 task failure, 2 usage/validation, 3 blocked/budget,
+4 lock conflict, 5 interrupted/cancelled.
+"""
+import fcntl
+import hashlib
+import json
+import math
+import os
+import posixpath
+import random
+import re
+import shutil
+import signal
+import subprocess
+import sys
+import threading
+import time
+
+SCHEMA_VERSION = 1
+HARD_MAX_PARALLEL = 2
+MAX_TASKS = 200
+MAX_PLAN_BYTES = 262144
+MAX_CONTENT_CHARS = 65536
+MAX_PROMPT_CHARS = 4000
+MAX_OUTPUT_CHARS = 20000
+MAX_EVENTS_KEEP = 5000
+ZERO_COST_MODELS = {"opencode/subq-savant-1.4-free", "opencode/tinsel-alpha-free"}
+ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$")
+ARGV0_RE = re.compile(r"^[A-Za-z0-9._-]+$")
+
+STATES = ["pending", "ready", "running", "awaiting_approval", "retry_wait",
+          "succeeded", "failed", "blocked", "cancelled", "interrupted", "skipped"]
+TRANSITIONS = {
+    "pending": {"ready", "blocked", "cancelled", "skipped"},
+    "ready": {"running", "cancelled", "blocked"},
+    "running": {"awaiting_approval", "succeeded", "failed", "retry_wait",
+                "cancelled", "interrupted", "blocked"},
+    "awaiting_approval": {"running", "failed", "cancelled", "interrupted", "blocked"},
+    "retry_wait": {"ready", "cancelled", "blocked", "failed"},
+    "interrupted": {"ready", "blocked", "cancelled"},
+    "blocked": {"ready", "cancelled"},
+    "succeeded": set(), "failed": set(), "cancelled": set(), "skipped": set(),
+}
+FAIL_CATEGORIES = {"transient_429", "provider_unavailable", "auth", "permission_declined",
+                   "permission_timeout", "resource_exhausted", "budget_exhausted",
+                   "validation", "test_failure", "timeout", "worker_crash",
+                   "unsupported", "uncertain_side_effect", "unknown"}
+RETRYABLE = {"transient_429", "provider_unavailable"}
+TOP_KEYS = {"schema_version", "workflow_id", "title", "limits", "tasks"}
+LIMIT_KEYS = {"max_parallel", "deadline_s", "spend_cap_usd", "fail_fast",
+              "approval_timeout_s", "load_soft_mult", "load_hard_mult",
+              "mem_min_pct", "disk_min_gb"}
+TASK_KEYS = {"id", "description", "depends_on", "adapter", "action", "scope",
+             "acceptance", "timeout_s", "max_attempts", "idempotent", "model"}
+SCOPE_KEYS = {"read_only", "read_paths", "write_paths"}
+ACCEPT_KEYS = {"kind", "argv", "path"}
+FIXTURE_KINDS = {"write_file", "append_file", "mkdir", "sleep", "fail", "increment", "increment_sleep", "flaky"}
+ACP_KINDS = {"prompt"}
+
+
+class PlanError(Exception):
+    pass
+
+
+class LockConflict(Exception):
+    pass
+
+
+def _is_int(v):
+    return isinstance(v, int) and not isinstance(v, bool)
+
+
+def _is_num(v):
+    return (isinstance(v, (int, float)) and not isinstance(v, bool)
+            and math.isfinite(float(v)))
+
+
+def _check_keys(obj, allowed, where):
+    unknown = set(obj.keys()) - allowed
+    if unknown:
+        raise PlanError(where + ": unknown field(s): " + ", ".join(sorted(unknown)))
+
+
+def _rel_path(p, where):
+    if not isinstance(p, str) or not p or len(p) > 512:
+        raise PlanError(where + ": invalid path")
+    if p.startswith("/") or "\\" in p or "\x00" in p:
+        raise PlanError(where + ": path must be workspace-relative: " + p)
+    norm = posixpath.normpath(p)
+    if norm in (".", "..") or norm.startswith("../") or norm.startswith("/"):
+        raise PlanError(where + ": path traversal rejected: " + p)
+    return norm
+
+
+def _validate_action(task, where):
+    action = task.get("action")
+    if not isinstance(action, dict):
+        raise PlanError(where + ": action must be an object")
+    kind = action.get("kind")
+    adapter = task.get("adapter")
+    if adapter == "fixture":
+        if kind not in FIXTURE_KINDS:
+            raise PlanError(where + ": unknown fixture action kind: " + str(kind))
+        if kind in ("write_file", "append_file"):
+            _check_keys(action, {"kind", "path", "content"}, where + ".action")
+            action["_path"] = _rel_path(action.get("path"), where + ".action.path")
+            content = action.get("content")
+            if not isinstance(content, str) or len(content) > MAX_CONTENT_CHARS:
+                raise PlanError(where + ".action.content: must be string <= 65536 chars")
+        elif kind == "mkdir":
+            _check_keys(action, {"kind", "path"}, where + ".action")
+            action["_path"] = _rel_path(action.get("path"), where + ".action.path")
+        elif kind == "sleep":
+            _check_keys(action, {"kind", "seconds"}, where + ".action")
+            if not _is_num(action.get("seconds")) or not (0 < float(action["seconds"]) <= 30):
+                raise PlanError(where + ".action.seconds: must be in (0, 30]")
+        elif kind == "fail":
+            _check_keys(action, {"kind", "category", "retry_after_s"}, where + ".action")
+            if action.get("category") not in FAIL_CATEGORIES:
+                raise PlanError(where + ".action.category: unknown category")
+            if "retry_after_s" in action and (not _is_num(action["retry_after_s"])
+                                              or not (0 <= float(action["retry_after_s"]) <= 3600)):
+                raise PlanError(where + ".action.retry_after_s: invalid")
+        elif kind == "increment":
+            _check_keys(action, {"kind", "path"}, where + ".action")
+            action["_path"] = _rel_path(action.get("path"), where + ".action.path")
+        elif kind == "flaky":
+            _check_keys(action, {"kind", "times", "category"}, where + ".action")
+            if not _is_int(action.get("times")) or not (0 <= action["times"] <= 10):
+                raise PlanError(where + ".action.times must be int in [0, 10]")
+            if action.get("category") not in FAIL_CATEGORIES:
+                raise PlanError(where + ".action.category: unknown category")
+        elif kind == "increment_sleep":
+            _check_keys(action, {"kind", "path", "seconds"}, where + ".action")
+            action["_path"] = _rel_path(action.get("path"), where + ".action.path")
+            if not _is_num(action.get("seconds")) or not (0 < float(action["seconds"]) <= 120):
+                raise PlanError(where + ".action.seconds: must be in (0, 120]")
+    elif adapter == "acp":
+        if kind not in ACP_KINDS:
+            raise PlanError(where + ": unknown acp action kind: " + str(kind))
+        _check_keys(action, {"kind", "text"}, where + ".action")
+        text = action.get("text")
+        if not isinstance(text, str) or not text.strip() or len(text) > MAX_PROMPT_CHARS:
+            raise PlanError(where + ".action.text: must be non-empty string <= 4000 chars")
+    else:
+        raise PlanError(where + ": adapter must be fixture or acp")
+
+
+def validate_plan(raw, raw_bytes_len=None):
+    """Validate parsed plan JSON. Returns normalized plan dict. Raises PlanError."""
+    if raw_bytes_len is not None and raw_bytes_len > MAX_PLAN_BYTES:
+        raise PlanError("plan exceeds 262144 bytes")
+    if not isinstance(raw, dict):
+        raise PlanError("plan must be a JSON object")
+    _check_keys(raw, TOP_KEYS, "plan")
+    if raw.get("schema_version") != SCHEMA_VERSION:
+        raise PlanError("unsupported schema_version: " + str(raw.get("schema_version")))
+    wid = raw.get("workflow_id")
+    if not isinstance(wid, str) or not ID_RE.match(wid):
+        raise PlanError("workflow_id invalid")
+    if not isinstance(raw.get("title", ""), str) or len(raw.get("title", "")) > 200:
+        raise PlanError("title invalid")
+    limits = raw.get("limits") or {}
+    if not isinstance(limits, dict):
+        raise PlanError("limits must be an object")
+    _check_keys(limits, LIMIT_KEYS, "limits")
+    norm_limits = {"max_parallel": 2, "deadline_s": 3600, "spend_cap_usd": 0,
+                   "fail_fast": False, "approval_timeout_s": 300,
+                   "load_soft_mult": 1.0, "load_hard_mult": 2.0,
+                   "mem_min_pct": 10, "disk_min_gb": 1}
+    norm_limits.update(limits)
+    if not _is_int(norm_limits["max_parallel"]) or not (1 <= norm_limits["max_parallel"] <= HARD_MAX_PARALLEL):
+        raise PlanError("limits.max_parallel must be int in [1, 2] (hard cap 2)")
+    if not _is_num(norm_limits["deadline_s"]) or not (1 <= float(norm_limits["deadline_s"]) <= 86400):
+        raise PlanError("limits.deadline_s invalid")
+    if not _is_num(norm_limits["spend_cap_usd"]) or float(norm_limits["spend_cap_usd"]) < 0:
+        raise PlanError("limits.spend_cap_usd invalid")
+    if not isinstance(norm_limits["fail_fast"], bool):
+        raise PlanError("limits.fail_fast must be boolean")
+    if not _is_num(norm_limits["approval_timeout_s"]) or not (1 <= float(norm_limits["approval_timeout_s"]) <= 3600):
+        raise PlanError("limits.approval_timeout_s invalid")
+    for k in ("load_soft_mult", "load_hard_mult"):
+        if not _is_num(norm_limits[k]) or not (0 < float(norm_limits[k]) <= 64):
+            raise PlanError("limits." + k + " invalid")
+    if float(norm_limits["load_hard_mult"]) < float(norm_limits["load_soft_mult"]):
+        raise PlanError("limits.load_hard_mult must be >= load_soft_mult")
+    if not _is_num(norm_limits["mem_min_pct"]) or not (0 <= float(norm_limits["mem_min_pct"]) <= 90):
+        raise PlanError("limits.mem_min_pct invalid")
+    if not _is_num(norm_limits["disk_min_gb"]) or not (0 <= float(norm_limits["disk_min_gb"]) <= 1000):
+        raise PlanError("limits.disk_min_gb invalid")
+    tasks = raw.get("tasks")
+    if not isinstance(tasks, list) or not (1 <= len(tasks) <= MAX_TASKS):
+        raise PlanError("tasks must be a list of 1..200 items")
+    if len(tasks) > 50 and norm_limits["spend_cap_usd"] == 0 and any(
+            isinstance(t, dict) and t.get("adapter") == "acp" for t in tasks):
+        raise PlanError("acp plans over 50 tasks require explicit spend_cap_usd accounting")
+    seen = set()
+    norm_tasks = []
+    for i, t in enumerate(tasks):
+        where = "tasks[" + str(i) + "]"
+        if not isinstance(t, dict):
+            raise PlanError(where + ": must be an object")
+        _check_keys(t, TASK_KEYS, where)
+        tid = t.get("id")
+        if not isinstance(tid, str) or not ID_RE.match(tid):
+            raise PlanError(where + ": id invalid")
+        if tid in seen:
+            raise PlanError(where + ": duplicate task id: " + tid)
+        seen.add(tid)
+        desc = t.get("description")
+        if not isinstance(desc, str) or not desc.strip() or len(desc) > 2000:
+            raise PlanError(where + ": description must be non-empty string <= 2000 chars")
+        deps = t.get("depends_on") or []
+        if not isinstance(deps, list) or len(deps) > 50 or not all(isinstance(d, str) for d in deps):
+            raise PlanError(where + ": depends_on must be list of task ids (<=50)")
+        if tid in deps:
+            raise PlanError(where + ": self-dependency rejected")
+        if len(set(deps)) != len(deps):
+            raise PlanError(where + ": duplicate dependencies rejected")
+        scope = t.get("scope") or {}
+        if not isinstance(scope, dict):
+            raise PlanError(where + ": scope must be an object")
+        _check_keys(scope, SCOPE_KEYS, where + ".scope")
+        read_only = scope.get("read_only", False)
+        if not isinstance(read_only, bool):
+            raise PlanError(where + ".scope.read_only must be boolean")
+        def _paths(key):
+            v = scope.get(key) or []
+            if not isinstance(v, list) or len(v) > 100:
+                raise PlanError(where + ".scope." + key + " must be list <=100")
+            return sorted(set(_rel_path(p, where + ".scope." + key) for p in v))
+        read_paths = _paths("read_paths")
+        write_paths = _paths("write_paths")
+        if read_only and write_paths:
+            raise PlanError(where + ": read_only task cannot declare write_paths")
+        acceptance = t.get("acceptance") or {"kind": "none"}
+        if not isinstance(acceptance, dict):
+            raise PlanError(where + ": acceptance must be an object")
+        _check_keys(acceptance, ACCEPT_KEYS, where + ".acceptance")
+        akind = acceptance.get("kind", "none")
+        if akind not in ("none", "exit0", "file_exists"):
+            raise PlanError(where + ".acceptance.kind invalid")
+        if akind == "exit0":
+            argv = acceptance.get("argv")
+            if (not isinstance(argv, list) or not (1 <= len(argv) <= 32)
+                    or not all(isinstance(a, str) and len(a) <= 512 for a in argv)
+                    or not ARGV0_RE.match(argv[0])):
+                raise PlanError(where + ".acceptance.argv invalid (argv form, no shell)")
+            if "path" in acceptance:
+                raise PlanError(where + ".acceptance: path not allowed for exit0")
+        elif akind == "file_exists":
+            acceptance = {"kind": "file_exists", "path": _rel_path(acceptance.get("path"), where + ".acceptance.path")}
+        else:
+            acceptance = {"kind": "none"}
+        timeout_s = t.get("timeout_s", 120)
+        if not _is_num(timeout_s) or not (1 <= float(timeout_s) <= 3600):
+            raise PlanError(where + ": timeout_s must be in [1, 3600]")
+        max_attempts = t.get("max_attempts", 1)
+        if not _is_int(max_attempts) or not (1 <= max_attempts <= 5):
+            raise PlanError(where + ": max_attempts must be int in [1, 5]")
+        idempotent = t.get("idempotent", False)
+        if not isinstance(idempotent, bool):
+            raise PlanError(where + ": idempotent must be boolean")
+        model = t.get("model")
+        if model is not None and (not isinstance(model, str) or len(model) > 200):
+            raise PlanError(where + ": model invalid")
+        nt = {"id": tid, "description": desc, "depends_on": list(deps),
+              "adapter": t.get("adapter"), "action": dict(t.get("action") or {}),
+              "scope": {"read_only": read_only, "read_paths": read_paths, "write_paths": write_paths},
+              "acceptance": acceptance, "timeout_s": float(timeout_s),
+              "max_attempts": max_attempts, "idempotent": idempotent}
+        if model is not None:
+            nt["model"] = model
+        _validate_action(nt, where)
+        if nt["adapter"] == "acp":
+            eff_model = model or DEFAULT_MODEL
+            if float(norm_limits["spend_cap_usd"]) == 0 and eff_model not in ZERO_COST_MODELS:
+                raise PlanError(where + ": acp model not in zero-cost allowlist and spend_cap_usd is 0: " + str(eff_model))
+        norm_tasks.append(nt)
+    ids = {t["id"] for t in norm_tasks}
+    for t in norm_tasks:
+        for d in t["depends_on"]:
+            if d not in ids:
+                raise PlanError("task " + t["id"] + ": unknown dependency " + d)
+    # cycle check (Kahn)
+    indeg = {t["id"]: len(t["depends_on"]) for t in norm_tasks}
+    children = {}
+    for t in norm_tasks:
+        for d in t["depends_on"]:
+            children.setdefault(d, []).append(t["id"])
+    queue = [tid for tid, deg in indeg.items() if deg == 0]
+    seen_n = 0
+    while queue:
+        n = queue.pop()
+        seen_n += 1
+        for c in children.get(n, []):
+            indeg[c] -= 1
+            if indeg[c] == 0:
+                queue.append(c)
+    if seen_n != len(norm_tasks):
+        raise PlanError("dependency cycle detected")
+    return {"schema_version": SCHEMA_VERSION, "workflow_id": wid,
+            "title": raw.get("title", ""), "limits": norm_limits, "tasks": norm_tasks}
+
+
+DEFAULT_MODEL = "opencode/subq-savant-1.4-free"
+
+
+def plan_digest(plan):
+    canon = json.dumps(plan, sort_keys=True, separators=(",", ":"))
+    return hashlib.sha256(canon.encode("utf-8")).hexdigest()
+
+
+def scopes_overlap(a, b):
+    for x in a:
+        for y in b:
+            if x == y or x.startswith(y + "/") or y.startswith(x + "/"):
+                return True
+    return False
+
+
+def _graph_width(tasks):
+    by_id = {t["id"]: t for t in tasks}
+    level = {}
+    def lev(tid):
+        if tid in level:
+            return level[tid]
+        deps = by_id[tid]["depends_on"]
+        level[tid] = 0 if not deps else 1 + max(lev(d) for d in deps)
+        return level[tid]
+    counts = {}
+    for t in tasks:
+        counts[lev(t["id"])] = counts.get(lev(t["id"]), 0) + 1
+    return max(counts.values()) if counts else 0
+
+
+def select_strategy(plan):
+    tasks = plan["tasks"]
+    limits = plan["limits"]
+    facts = {"tasks": len(tasks)}
+    width = _graph_width(tasks)
+    facts["max_ready_width"] = width
+    writers = [t for t in tasks if not t["scope"]["read_only"]]
+    # A writing task with no declared write scope has unknown scope.
+    unknown_scope = any((not t["scope"]["read_only"]) and not t["scope"]["write_paths"]
+                        for t in tasks)
+    conflict = False
+    for i in range(len(writers)):
+        for j in range(i + 1, len(writers)):
+            if scopes_overlap(writers[i]["scope"]["write_paths"], writers[j]["scope"]["write_paths"]):
+                conflict = True
+    facts["unknown_write_scope"] = unknown_scope
+    facts["write_conflict"] = conflict
+    if len(tasks) == 1:
+        return {"strategy": "direct", "rationale": "single-task",
+                "facts": facts, "constraints": {}, "fallback": None, "cap": 1}
+    if width <= 1:
+        return {"strategy": "sequential", "rationale": "dependency-chain",
+                "facts": facts, "constraints": {"width": width}, "fallback": None, "cap": 1}
+    if unknown_scope:
+        return {"strategy": "sequential", "rationale": "unknown-write-scope",
+                "facts": facts, "constraints": {}, "fallback": "concurrent->sequential: unknown write scope",
+                "cap": 1}
+    if conflict:
+        return {"strategy": "sequential", "rationale": "write-scope-conflict",
+                "facts": facts, "constraints": {}, "fallback": "concurrent->sequential: overlapping write scopes",
+                "cap": 1}
+    cap = min(HARD_MAX_PARALLEL, int(limits["max_parallel"]), width)
+    return {"strategy": "concurrent", "rationale": "independent-tasks",
+            "facts": facts, "constraints": {"width": width}, "fallback": None, "cap": cap}
+
+
+def resource_facts(workspace):
+    facts = {"cpu_count": os.cpu_count() or 1}
+    try:
+        facts["load1"] = round(os.getloadavg()[0], 3)
+    except Exception:
+        facts["load1"] = None
+    try:
+        mem = {}
+        with open("/proc/meminfo", encoding="utf-8") as fh:
+            for line in fh:
+                parts = line.split()
+                if len(parts) >= 2:
+                    mem[parts[0].rstrip(":")] = int(parts[1])
+        total = mem.get("MemTotal") or 0
+        avail = mem.get("MemAvailable") or 0
+        facts["mem_available_pct"] = round(100.0 * avail / total, 2) if total else None
+    except Exception:
+        facts["mem_available_pct"] = None
+    try:
+        free_gb = shutil.disk_usage(workspace).free / (1024 ** 3)
+        facts["disk_free_gb"] = round(free_gb, 3)
+    except Exception:
+        facts["disk_free_gb"] = None
+    return facts
+
+
+def resource_decision(facts, limits):
+    reasons = []
+    cap_limit = HARD_MAX_PARALLEL
+    load = facts.get("load1")
+    cpu = facts.get("cpu_count") or 1
+    if load is not None:
+        if load > cpu * float(limits["load_hard_mult"]):
+            reasons.append("load_hard")
+        elif load > cpu * float(limits["load_soft_mult"]):
+            cap_limit = 1
+            reasons.append("load_soft_cap1")
+    mem = facts.get("mem_available_pct")
+    if mem is not None and mem < float(limits["mem_min_pct"]):
+        reasons.append("memory_low")
+    disk = facts.get("disk_free_gb")
+    if disk is not None and disk < float(limits["disk_min_gb"]):
+        reasons.append("disk_low")
+    paused = any(r in reasons for r in ("load_hard", "memory_low", "disk_low"))
+    return {"cap": cap_limit, "paused": paused, "reasons": reasons, "facts": facts}
+
+
+
+
+# ---------------- state store ----------------
+
+class Store:
+    def __init__(self, state_root, workflow_id):
+        self.dir = os.path.join(state_root, workflow_id)
+        os.makedirs(self.dir, exist_ok=True)
+        try:
+            os.chmod(self.dir, 0o700)
+        except OSError:
+            pass
+        self.state_path = os.path.join(self.dir, "state.json")
+        self.events_path = os.path.join(self.dir, "events.jsonl")
+        self.lock_path = os.path.join(self.dir, "coordinator.lock")
+        self.decisions_dir = os.path.join(self.dir, "decisions")
+        os.makedirs(self.decisions_dir, exist_ok=True)
+        self._lock_fh = None
+        self.state = None
+        self._event_count = 0
+        self._io_lock = threading.Lock()
+        self._save_counter = 0
+
+    def acquire(self):
+        fh = open(self.lock_path, "a+", encoding="utf-8")
+        try:
+            fcntl.flock(fh.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError:
+            fh.close()
+            raise LockConflict("another coordinator owns workflow state: " + self.dir)
+        fh.seek(0)
+        fh.truncate()
+        fh.write(str(os.getpid()) + "\n")
+        fh.flush()
+        os.fsync(fh.fileno())
+        self._lock_fh = fh
+
+    def release(self):
+        if self._lock_fh is not None:
+            try:
+                fcntl.flock(self._lock_fh.fileno(), fcntl.LOCK_UN)
+                self._lock_fh.close()
+            except OSError:
+                pass
+            self._lock_fh = None
+
+    def _fsync_dir(self):
+        try:
+            fd = os.open(self.dir, os.O_RDONLY)
+            os.fsync(fd)
+            os.close(fd)
+        except OSError:
+            pass
+
+    def save(self):
+        with self._io_lock:
+            self._save_counter += 1
+            tmp = (self.state_path + ".tmp-" + str(os.getpid()) + "-" +
+                   str(threading.get_ident()) + "-" + str(self._save_counter))
+            data = json.dumps(self.state, sort_keys=True)
+            with open(tmp, "w", encoding="utf-8") as fh:
+                fh.write(data)
+                fh.flush()
+                os.fsync(fh.fileno())
+            try:
+                os.chmod(tmp, 0o600)
+            except OSError:
+                pass
+            os.replace(tmp, self.state_path)
+            self._fsync_dir()
+
+    def load(self):
+        try:
+            with open(self.state_path, encoding="utf-8") as fh:
+                return json.load(fh)
+        except Exception as e:
+            raise PlanError("corrupt or unreadable checkpoint: " + self.state_path + " (" + type(e).__name__ + ")")
+
+    def event(self, rec):
+        with self._io_lock:
+            self._event_locked(rec)
+
+    def _event_locked(self, rec):
+        rec = dict(rec)
+        rec["schema_version"] = SCHEMA_VERSION
+        rec["ts"] = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+        line = json.dumps(rec, sort_keys=True)
+        with open(self.events_path, "a", encoding="utf-8") as fh:
+            fh.write(line + "\n")
+            fh.flush()
+        self._event_count += 1
+        if self._event_count > MAX_EVENTS_KEEP * 2:
+            try:
+                with open(self.events_path, encoding="utf-8") as fh:
+                    lines = fh.readlines()
+                with open(self.events_path, "w", encoding="utf-8") as fh:
+                    fh.writelines(lines[-MAX_EVENTS_KEEP:])
+                self._event_count = MAX_EVENTS_KEEP
+            except OSError:
+                pass
+
+
+def _safe_join(workspace, rel):
+    """Resolve rel inside workspace; refuse symlink/traversal escape."""
+    target = os.path.join(workspace, rel)
+    ws_real = os.path.realpath(workspace)
+    parent_real = os.path.realpath(os.path.dirname(target) or workspace)
+    if parent_real != ws_real and not parent_real.startswith(ws_real + os.sep):
+        raise PlanError("path escapes workspace (symlink/traversal): " + rel)
+    if os.path.islink(target):
+        raise PlanError("refusing symlink target: " + rel)
+    return target
+
+
+def _bounded(text, limit=MAX_OUTPUT_CHARS):
+    if not isinstance(text, str):
+        text = str(text)
+    if len(text) > limit:
+        return text[:limit] + "...[truncated " + str(len(text) - limit) + " chars]"
+    return text
+
+
+class AdapterResult:
+    def __init__(self, status, category=None, summary="", usage=None, retry_after_s=None):
+        self.status = status  # succeeded | failed
+        self.category = category
+        self.summary = _bounded(summary, 2000)
+        self.usage = usage  # dict with *_tokens / cost_usd or None fields
+        self.retry_after_s = retry_after_s
+
+
+class Ctx:
+    def __init__(self, workspace, store, task, attempt_n, cancel_event, on_awaiting=None):
+        self.workspace = workspace
+        self.store = store
+        self.task = task
+        self.attempt_n = attempt_n
+        self.cancel_event = cancel_event
+        self.on_awaiting = on_awaiting  # callback(task_id, info) for ACP approvals
+        self.deadline = time.monotonic() + float(task["timeout_s"])
+
+
+class FixtureAdapter:
+    """Deterministic fixture worker. Structured actions only; no shell."""
+    name = "fixture"
+
+    def execute(self, ctx):
+        action = ctx.task["action"]
+        kind = action["kind"]
+        try:
+            if kind == "write_file":
+                path = _safe_join(ctx.workspace, action["_path"])
+                os.makedirs(os.path.dirname(path), exist_ok=True)
+                with open(path, "w", encoding="utf-8") as fh:
+                    fh.write(action["content"])
+                return AdapterResult("succeeded", summary="wrote " + action["_path"])
+            if kind == "append_file":
+                path = _safe_join(ctx.workspace, action["_path"])
+                os.makedirs(os.path.dirname(path), exist_ok=True)
+                with open(path, "a", encoding="utf-8") as fh:
+                    fh.write(action["content"])
+                return AdapterResult("succeeded", summary="appended " + action["_path"])
+            if kind == "mkdir":
+                path = _safe_join(ctx.workspace, action["_path"])
+                os.makedirs(path, exist_ok=True)
+                return AdapterResult("succeeded", summary="mkdir " + action["_path"])
+            if kind == "increment":
+                path = _safe_join(ctx.workspace, action["_path"])
+                os.makedirs(os.path.dirname(path), exist_ok=True)
+                n = 0
+                if os.path.isfile(path):
+                    with open(path, encoding="utf-8") as fh:
+                        n = int((fh.read().strip() or "0"))
+                with open(path, "w", encoding="utf-8") as fh:
+                    fh.write(str(n + 1))
+                return AdapterResult("succeeded", summary="incremented " + action["_path"] + " to " + str(n + 1))
+            if kind == "flaky":
+                cdir = os.path.join(ctx.store.dir, "counters")
+                os.makedirs(cdir, exist_ok=True)
+                cpath = os.path.join(cdir, ctx.task["id"] + ".json")
+                n = 0
+                if os.path.isfile(cpath):
+                    with open(cpath, encoding="utf-8") as fh:
+                        n = int(json.load(fh).get("n", 0))
+                n += 1
+                with open(cpath, "w", encoding="utf-8") as fh:
+                    json.dump({"n": n}, fh)
+                if n <= int(action["times"]):
+                    return AdapterResult("failed", action["category"],
+                                         "fixture flaky failure " + str(n),
+                                         retry_after_s=action.get("retry_after_s"))
+                return AdapterResult("succeeded", summary="flaky recovered after " + str(n - 1) + " failures")
+            if kind == "increment_sleep":
+                r = self._increment(ctx, action)
+                if r.status != "succeeded":
+                    return r
+                if self._sleep(ctx, float(action["seconds"])):
+                    return AdapterResult("failed", "timeout", "cancelled during sleep")
+                return AdapterResult("succeeded", summary=r.summary)
+            if kind == "sleep":
+                if self._sleep(ctx, float(action["seconds"])):
+                    return AdapterResult("failed", "timeout", "cancelled during sleep")
+                return AdapterResult("succeeded", summary="slept " + str(action["seconds"]) + "s")
+            if kind == "fail":
+                cat = action["category"]
+                return AdapterResult("failed", cat, "fixture fault injected: " + cat,
+                                     retry_after_s=action.get("retry_after_s"))
+        except PlanError as e:
+            return AdapterResult("failed", "validation", str(e))
+        except Exception as e:
+            return AdapterResult("failed", "worker_crash", type(e).__name__ + ": " + str(e))
+        return AdapterResult("failed", "unsupported", "unknown fixture kind")
+
+    def _increment(self, ctx, action):
+        path = _safe_join(ctx.workspace, action["_path"])
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        n = 0
+        if os.path.isfile(path):
+            with open(path, encoding="utf-8") as fh:
+                n = int((fh.read().strip() or "0"))
+        with open(path, "w", encoding="utf-8") as fh:
+            fh.write(str(n + 1))
+        return AdapterResult("succeeded", summary="incremented " + action["_path"])
+
+    def _sleep(self, ctx, seconds):
+        end = time.monotonic() + seconds
+        while time.monotonic() < end:
+            if ctx.cancel_event.is_set() or time.monotonic() > ctx.deadline:
+                return True
+            ctx.cancel_event.wait(0.05)
+        return ctx.cancel_event.is_set()
+
+
+def run_acceptance(task, workspace):
+    """Returns (ok, detail). Runs after adapter success; argv form only."""
+    acc = task["acceptance"]
+    kind = acc["kind"]
+    if kind == "none":
+        return True, "no acceptance check"
+    if kind == "file_exists":
+        try:
+            path = _safe_join(workspace, acc["path"])
+        except PlanError as e:
+            return False, str(e)
+        return (os.path.isfile(path), "file_exists: " + acc["path"])
+    if kind == "exit0":
+        argv = acc["argv"]
+        try:
+            r = subprocess.run(argv, cwd=workspace, shell=False, capture_output=True,
+                               text=True, timeout=min(float(task["timeout_s"]), 120))
+        except Exception as e:
+            return False, "acceptance spawn failed: " + type(e).__name__
+        out = _bounded((r.stdout or "") + (r.stderr or ""), 2000)
+        return (r.returncode == 0, "exit0 rc=" + str(r.returncode) + " " + out)
+    return False, "unknown acceptance kind"
+
+
+class Runtime:
+    def __init__(self, plan, workspace, state_root, adapters=None, clock=None, rand=None):
+        self.plan = plan
+        self.workspace = os.path.abspath(workspace)
+        self.store = Store(state_root, plan["workflow_id"])
+        self.adapters = adapters or {"fixture": FixtureAdapter()}
+        self._rand = rand or random.Random(1234)
+        self.cancel_event = threading.Event()
+        self.condition = threading.Condition()
+        self.active = 0
+        self.peak_active = 0
+        self.cooldown_until = 0.0
+        self.deadline_mono = time.monotonic() + float(plan["limits"]["deadline_s"])
+        self.strategy = select_strategy(plan)
+        self.threads = {}
+
+    # ---- state helpers ----
+    def _transition(self, task_id, to, category=None, detail=""):
+        st = self.store.state
+        t = st["tasks"][task_id]
+        cur = t["status"]
+        if to not in TRANSITIONS.get(cur, set()):
+            raise RuntimeError("illegal transition " + cur + " -> " + to + " for " + task_id)
+        t["status"] = to
+        t["updated_at"] = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+        if category:
+            t["last_category"] = category
+        self.store.event({"event": "transition", "workflow_id": self.plan["workflow_id"],
+                          "task_id": task_id, "attempt": t.get("current_attempt"),
+                          "from": cur, "to": to, "category": category,
+                          "detail": _bounded(detail, 500), "active_workers": self.active})
+        self.store.save()
+
+    def _attempt_rec(self, task_id):
+        t = self.store.state["tasks"][task_id]
+        return t["attempts"][-1] if t["attempts"] else None
+
+    def _new_attempt(self, task):
+        st = self.store.state
+        t = st["tasks"][task["id"]]
+        n = len(t["attempts"]) + 1
+        t["attempts"].append({"n": n, "status": "running",
+                              "started_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+                              "ended_at": None, "duration_s": None,
+                              "category": None, "summary": "", "usage": None,
+                              "accepted": False})
+        t["current_attempt"] = n
+        return n
+
+    def _finish_attempt(self, task_id, status, category, summary, usage=None):
+        rec = self._attempt_rec(task_id)
+        if rec is None:
+            return
+        rec["status"] = status
+        rec["category"] = category
+        rec["summary"] = _bounded(summary or "", 2000)
+        rec["usage"] = usage
+        rec["ended_at"] = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+        if rec.get("_mono_start") is not None:
+            rec["duration_s"] = round(time.monotonic() - rec.pop("_mono_start"), 3)
+        self.store.save()
+
+    def init_state(self, resume=False):
+        wid = self.plan["workflow_id"]
+        digest = plan_digest(self.plan)
+        if resume and os.path.isfile(self.store.state_path):
+            loaded = self.store.load()
+            if loaded.get("schema_version") != SCHEMA_VERSION:
+                raise PlanError("state schema_version unsupported: " + str(loaded.get("schema_version")))
+            if loaded.get("plan_digest") != digest:
+                raise PlanError("plan drift: digest mismatch with checkpoint")
+            self.store.state = loaded
+            return loaded
+        st = {"schema_version": SCHEMA_VERSION, "workflow_id": wid,
+              "plan_digest": digest,
+              "created_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+              "updated_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+              "strategy": self.strategy,
+              "limits": self.plan["limits"],
+              "status": "running",
+              "usage": {"input_tokens": 0, "output_tokens": 0, "cost_usd": 0.0,
+                        "tokens_unknown": False, "cost_unknown": False},
+              "tasks": {}}
+        for task in self.plan["tasks"]:
+            st["tasks"][task["id"]] = {"status": "pending", "depends_on": task["depends_on"],
+                                       "attempts": [], "current_attempt": 0,
+                                       "accepted": False, "last_category": None,
+                                       "updated_at": st["created_at"]}
+        self.store.state = st
+        self.store.save()
+        self.store.event({"event": "workflow_created", "workflow_id": wid,
+                          "strategy": self.strategy["strategy"],
+                          "rationale": self.strategy["rationale"], "cap": self.strategy["cap"]})
+        return st
+
+    def reconcile_resume(self, confirm_uncertain=()):
+        st = self.store.state
+        changed = False
+        for task in self.plan["tasks"]:
+            t = st["tasks"][task["id"]]
+            if t["status"] == "running" or t["status"] == "awaiting_approval":
+                self._transition(task["id"], "interrupted", detail="reconciled on resume")
+                changed = True
+            if t["status"] == "interrupted":
+                if (not task["idempotent"]) and t["attempts"] and task["id"] in confirm_uncertain:
+                    pass  # explicit operator confirmation: fall through to retry
+                elif not task["idempotent"] and t["attempts"]:
+                    # dispatched non-idempotent work may have side effects: block
+                    self._transition(task["id"], "blocked", category="uncertain_side_effect",
+                                     detail="interrupted non-idempotent task; resume --confirm-task required")
+                    changed = True
+                    continue
+                self._transition(task["id"], "ready", category="uncertain_side_effect" if t["attempts"] else None,
+                                 detail="requeued on resume")
+                changed = True
+            elif t["status"] == "retry_wait":
+                self._transition(task["id"], "ready", detail="retry_wait reset on resume")
+                changed = True
+            elif t["status"] == "blocked" and t.get("last_category") == "uncertain_side_effect" \
+                    and task["id"] in confirm_uncertain:
+                self._transition(task["id"], "ready", category="uncertain_side_effect",
+                                 detail="operator confirmed re-dispatch after interruption")
+                changed = True
+        return changed
+
+
+
+    # ---- execution ----
+    def request_cancel(self, reason="operator"):
+        self.cancel_event.set()
+        with self.condition:
+            for ev in getattr(self, "attempt_events", {}).values():
+                ev.set()
+            self.condition.notify_all()
+        try:
+            st = self.store.state
+            if st is not None:
+                st["status"] = "cancelling"
+                self.store.save()
+            self.store.event({"event": "cancel_requested", "workflow_id": self.plan["workflow_id"],
+                              "detail": reason})
+        except Exception:
+            pass
+
+    def _check_cancel_file(self):
+        if os.path.isfile(os.path.join(self.store.dir, "cancel.request")):
+            if not self.cancel_event.is_set():
+                self.request_cancel("cancel.request file")
+
+    def _ready_tasks(self):
+        st = self.store.state
+        ready = []
+        for task in self.plan["tasks"]:
+            t = st["tasks"][task["id"]]
+            if t["status"] not in ("pending", "ready"):
+                continue
+            dep_statuses = [st["tasks"][d]["status"] for d in task["depends_on"]]
+            if all(s == "succeeded" for s in dep_statuses):
+                ready.append(task)
+        return ready
+
+    def _propagate_blocks(self):
+        st = self.store.state
+        changed = True
+        while changed:
+            changed = False
+            for task in self.plan["tasks"]:
+                t = st["tasks"][task["id"]]
+                if t["status"] in ("pending", "ready", "retry_wait"):
+                    bad = [d for d in task["depends_on"]
+                           if st["tasks"][d]["status"] in ("failed", "blocked", "cancelled", "skipped")]
+                    if bad:
+                        self._transition(task["id"], "blocked", category="test_failure",
+                                         detail="prerequisite not succeeded: " + ", ".join(bad))
+                        changed = True
+
+    def _accumulate_usage(self, usage):
+        if not usage:
+            self.store.state["usage"]["tokens_unknown"] = True
+            self.store.state["usage"]["cost_unknown"] = True
+            return
+        u = self.store.state["usage"]
+        for k in ("input_tokens", "output_tokens"):
+            v = usage.get(k)
+            if v is None:
+                u["tokens_unknown"] = True
+            else:
+                u[k] += int(v)
+        c = usage.get("cost_usd")
+        if c is None:
+            u["cost_unknown"] = True
+        else:
+            u["cost_usd"] = round(u["cost_usd"] + float(c), 6)
+
+    def _spend_exceeded(self):
+        cap = float(self.plan["limits"]["spend_cap_usd"])
+        if cap <= 0:
+            return False
+        spent = self.store.state["usage"].get("cost_usd", 0.0)
+        return spent is not None and spent > cap
+
+    def _worker(self, task):
+        try:
+            self._worker_inner(task)
+        except Exception:
+            # Never leak the concurrency permit on an unexpected worker error.
+            with self.condition:
+                self.active -= 1
+                self.condition.notify_all()
+
+    def _worker_inner(self, task):
+        tid = task["id"]
+        attempt_n = self._new_attempt(task)
+        rec = self._attempt_rec(tid)
+        rec["_mono_start"] = time.monotonic()
+        self.store.save()
+        cancel_ev = threading.Event()
+        with self.condition:
+            self.attempt_events[tid] = cancel_ev
+        if self.cancel_event.is_set():
+            cancel_ev.set()
+        def on_awaiting(kind, info):
+            with self.condition:
+                cur = self.store.state["tasks"][tid]["status"]
+                try:
+                    if kind == "awaiting" and cur == "running":
+                        self._transition(tid, "awaiting_approval", detail=_bounded(str(info), 300))
+                    elif kind == "resumed" and cur == "awaiting_approval":
+                        self._transition(tid, "running", detail="approval decided")
+                except RuntimeError:
+                    pass
+                self.condition.notify_all()
+        task = dict(task)
+        task["_limits"] = self.plan["limits"]
+        ctx = Ctx(self.workspace, self.store, task, attempt_n, cancel_ev, on_awaiting)
+        adapter = self.adapters.get(task["adapter"])
+        result = None
+        try:
+            if adapter is None:
+                result = AdapterResult("failed", "unsupported", "no adapter: " + str(task["adapter"]))
+            else:
+                result = adapter.execute(ctx)
+        except Exception as e:
+            result = AdapterResult("failed", "worker_crash", type(e).__name__ + ": " + str(e))
+        with self.condition:
+            self.attempt_events.pop(tid, None)
+            cur = self.store.state["tasks"][tid]["status"]
+            cur_attempt = self.store.state["tasks"][tid].get("current_attempt")
+            stale = (cur_attempt != attempt_n) or cur in ("succeeded", "failed", "cancelled", "blocked")
+            if stale:
+                self.store.event({"event": "stale_attempt_discarded", "task_id": tid,
+                                  "attempt": attempt_n, "detail": _bounded(result.summary, 200)})
+                self.active -= 1
+                self.condition.notify_all()
+                return
+            self._accumulate_usage(result.usage)
+            if self.cancel_event.is_set():
+                self._finish_attempt(tid, "cancelled", result.category or "timeout", result.summary, result.usage)
+                try:
+                    self._transition(tid, "cancelled", category=result.category, detail="workflow cancelled")
+                except RuntimeError:
+                    pass
+            elif result.status == "succeeded":
+                ok, detail = run_acceptance(task, self.workspace)
+                if ok:
+                    self._finish_attempt(tid, "succeeded", None, result.summary, result.usage)
+                    self.store.state["tasks"][tid]["accepted"] = True
+                    self.store.save()
+                    try:
+                        self._transition(tid, "succeeded", detail=detail)
+                    except RuntimeError:
+                        pass
+                else:
+                    self._finish_attempt(tid, "failed", "test_failure", detail, result.usage)
+                    try:
+                        self._transition(tid, "failed", category="test_failure", detail=detail)
+                    except RuntimeError:
+                        pass
+            else:
+                cat = result.category or "unknown"
+                self._finish_attempt(tid, "failed", cat, result.summary, result.usage)
+                retryable = cat in RETRYABLE or (task["idempotent"] and cat in ("timeout", "worker_crash"))
+                if retryable and attempt_n < int(task["max_attempts"]) and not self._past_deadline():
+                    base = min(30.0, 0.5 * (2 ** (attempt_n - 1)))
+                    wait_s = base + self._rand.uniform(0, 0.25 * base)
+                    if result.retry_after_s is not None:
+                        wait_s = max(wait_s, min(float(result.retry_after_s), 3600.0))
+                    if cat == "transient_429":
+                        self.cooldown_until = max(self.cooldown_until, time.monotonic() + min(wait_s, 300.0))
+                    rec2 = self._attempt_rec(tid)
+                    rec2["retry_wait_s"] = round(wait_s, 3)
+                    rec2["ready_at_mono"] = time.monotonic() + wait_s
+                    self.store.save()
+                    try:
+                        self._transition(tid, "retry_wait", category=cat,
+                                         detail="retry in " + str(round(wait_s, 2)) + "s")
+                    except RuntimeError:
+                        pass
+                else:
+                    try:
+                        self._transition(tid, "failed", category=cat, detail=result.summary)
+                    except RuntimeError:
+                        pass
+            self.active -= 1
+            self.condition.notify_all()
+
+    def _past_deadline(self):
+        return time.monotonic() > self.deadline_mono
+
+    def run(self):
+        self.attempt_events = {}
+        st = self.store.state
+        limits = self.plan["limits"]
+        eff_cap = min(self.strategy["cap"], int(limits["max_parallel"]), HARD_MAX_PARALLEL)
+        last_resource_event = 0.0
+        while True:
+            self._check_cancel_file()
+            with self.condition:
+                st = self.store.state
+                # retry waits ready
+                now = time.monotonic()
+                for task in self.plan["tasks"]:
+                    t = st["tasks"][task["id"]]
+                    if t["status"] == "retry_wait":
+                        rec = self._attempt_rec(task["id"]) or {}
+                        if now >= float(rec.get("ready_at_mono", 0)):
+                            self._transition(task["id"], "ready", detail="retry wait elapsed")
+                self._propagate_blocks()
+                for task in self.plan["tasks"]:
+                    t = st["tasks"][task["id"]]
+                    if (t["status"] == "blocked" and task["depends_on"]
+                            and t.get("last_category") != "uncertain_side_effect"
+                            and all(st["tasks"][d]["status"] == "succeeded"
+                                    for d in task["depends_on"])):
+                        self._transition(task["id"], "ready", detail="prerequisites now succeeded")
+                # fail-fast: cancel everything not running
+                if limits.get("fail_fast"):
+                    any_failed = any(t["status"] == "failed" for t in st["tasks"].values())
+                    if any_failed and not self.cancel_event.is_set():
+                        self.request_cancel("fail_fast after failure")
+                if self.cancel_event.is_set():
+                    for task in self.plan["tasks"]:
+                        t = st["tasks"][task["id"]]
+                        if t["status"] in ("pending", "ready", "retry_wait"):
+                            self._transition(task["id"], "cancelled", detail="workflow cancelled")
+                    # running tasks get cancelled via attempt events; force after grace below
+                # per-attempt deadline enforcement
+                for task in self.plan["tasks"]:
+                    t = st["tasks"][task["id"]]
+                    if t["status"] in ("running", "awaiting_approval"):
+                        rec = self._attempt_rec(task["id"]) or {}
+                        start = rec.get("_mono_start")
+                        if start is not None and time.monotonic() - start > float(task["timeout_s"]) + 10:
+                            ev = self.attempt_events.get(task["id"])
+                            if ev is not None:
+                                ev.set()
+                # resource admission
+                facts = resource_facts(self.workspace)
+                rdec = resource_decision(facts, limits)
+                cap_now = min(eff_cap, rdec["cap"])
+                if rdec["paused"] and time.monotonic() - last_resource_event > 5:
+                    self.store.event({"event": "resource_pause", "workflow_id": self.plan["workflow_id"],
+                                      "detail": ", ".join(rdec["reasons"]), "facts": facts})
+                    last_resource_event = time.monotonic()
+                budget_stop = self._spend_exceeded()
+                # dispatch
+                if not self.cancel_event.is_set() and not rdec["paused"] and not budget_stop \
+                        and time.monotonic() >= self.cooldown_until and not self._past_deadline():
+                    for task in self._ready_tasks():
+                        if self.active >= cap_now:
+                            break
+                        t = st["tasks"][task["id"]]
+                        if t["status"] == "pending":
+                            self._transition(task["id"], "ready", detail="dependencies satisfied")
+                        if st["tasks"][task["id"]]["status"] != "ready":
+                            continue
+                        self._transition(task["id"], "running", detail="dispatched")
+                        self.active += 1
+                        self.peak_active = max(self.peak_active, self.active)
+                        th = threading.Thread(target=self._worker, args=(task,), daemon=True,
+                                              name="forge-task-" + task["id"])
+                        self.threads[task["id"]] = th
+                        th.start()
+                statuses = [t["status"] for t in st["tasks"].values()]
+                terminal = all(s in ("succeeded", "failed", "blocked", "cancelled", "skipped") for s in statuses)
+                if terminal and self.active == 0:
+                    break
+                if self._past_deadline() and self.active == 0:
+                    if any(s in ("pending", "ready", "retry_wait", "running", "awaiting_approval") for s in statuses):
+                        self.request_cancel("workflow deadline exceeded")
+                        for task in self.plan["tasks"]:
+                            t = st["tasks"][task["id"]]
+                            if t["status"] in ("pending", "ready", "retry_wait"):
+                                self._transition(task["id"], "blocked", category="timeout",
+                                                 detail="workflow deadline exceeded")
+                    statuses = [t["status"] for t in st["tasks"].values()]
+                    if all(s in ("succeeded", "failed", "blocked", "cancelled", "skipped") for s in statuses):
+                        break
+                if budget_stop and self.active == 0:
+                    for task in self.plan["tasks"]:
+                        t = st["tasks"][task["id"]]
+                        if t["status"] in ("pending", "ready", "retry_wait"):
+                            self._transition(task["id"], "blocked", category="budget_exhausted",
+                                             detail="spend cap exceeded")
+                    break
+                self.condition.wait(timeout=0.1)
+        # join workers briefly (daemon threads; adapters own subprocess cleanup)
+        for th in list(self.threads.values()):
+            th.join(timeout=2)
+        st = self.store.state
+        counts = {}
+        for t in st["tasks"].values():
+            counts[t["status"]] = counts.get(t["status"], 0) + 1
+        if counts.get("failed"):
+            final = "failed"
+        elif counts.get("blocked"):
+            final = "blocked"
+        elif counts.get("cancelled") or self.cancel_event.is_set():
+            final = "cancelled"
+        else:
+            final = "succeeded"
+        st["status"] = final
+        st["peak_active_workers"] = self.peak_active
+        st["updated_at"] = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+        self.store.save()
+        self.store.event({"event": "workflow_finished", "workflow_id": self.plan["workflow_id"],
+                          "final_status": final, "counts": counts,
+                          "peak_active_workers": self.peak_active,
+                          "usage": st["usage"]})
+        return final
+
+
+
+
+# ---------------- live ACP adapter ----------------
+
+def _find_opencode_cli():
+    import glob as _glob
+    path = os.environ.get("FORGE_OPENCODE_CLI")
+    if path and os.path.isfile(path):
+        return path
+    homes = []
+    try:
+        import pwd as _pwd
+        homes.append(_pwd.getpwuid(os.getuid()).pw_dir)
+    except Exception:
+        pass
+    homes.append(os.path.expanduser("~"))
+    for home in homes:
+        hits = sorted(_glob.glob(os.path.join(home, ".local/share/rune-opencode/cli/*/opencode-cli")))
+        if hits:
+            return hits[-1]
+    return shutil.which("opencode")
+
+
+class AcpAdapter:
+    """Live adapter over the supported ACP stdio protocol (opencode acp)."""
+    name = "acp"
+
+    def __init__(self, cli=None):
+        self.cli = cli or _find_opencode_cli()
+
+    def execute(self, ctx):
+        if not self.cli or not os.path.isfile(self.cli):
+            return AdapterResult("failed", "unsupported", "opencode CLI not found for acp adapter")
+        import select as _select
+        env = {}
+        for k in ("PATH", "HOME", "LANG", "LC_ALL", "TERM",
+                  "XDG_CONFIG_HOME", "XDG_DATA_HOME", "XDG_STATE_HOME", "XDG_CACHE_HOME",
+                  "FORGE_OPENCODE_CLI"):
+            if k in os.environ:
+                env[k] = os.environ[k]
+        env.setdefault("PATH", "/usr/bin:/bin")
+        proc = None
+        try:
+            proc = subprocess.Popen([self.cli, "acp"], stdin=subprocess.PIPE,
+                                    stdout=subprocess.PIPE, cwd=ctx.workspace,
+                                    env=env, text=True, bufsize=1,
+                                    start_new_session=True)
+        except Exception as e:
+            return AdapterResult("failed", "provider_unavailable", "acp spawn failed: " + type(e).__name__)
+        usage = {"input_tokens": None, "output_tokens": None, "cost_usd": None}
+        text_tail = []
+        try:
+            def send(obj):
+                proc.stdin.write(json.dumps(obj) + "\n")
+                proc.stdin.flush()
+            def read_msg(timeout):
+                r, _, _ = _select.select([proc.stdout], [], [], timeout)
+                if not r:
+                    return None
+                line = proc.stdout.readline()
+                if not line:
+                    return "EOF"
+                return json.loads(line)
+            def pump(want_id, deadline):
+                while time.monotonic() < deadline:
+                    if ctx.cancel_event.is_set() or time.monotonic() > ctx.deadline:
+                        return ("cancelled", None)
+                    m = read_msg(0.5)
+                    if m is None:
+                        continue
+                    if m == "EOF":
+                        return ("eof", None)
+                    if "method" in m:
+                        self._handle(ctx, m, text_tail, usage, send)
+                        continue
+                    if m.get("id") == want_id and ("result" in m or "error" in m):
+                        return ("ok", m)
+                return ("timeout", None)
+            send({"jsonrpc": "2.0", "id": 1, "method": "initialize",
+                  "params": {"protocolVersion": 1, "clientCapabilities": {}}})
+            st, _ = pump(1, time.monotonic() + 60)
+            if st != "ok":
+                return AdapterResult("failed", "provider_unavailable", "acp initialize: " + st)
+            send({"jsonrpc": "2.0", "id": 2, "method": "authenticate",
+                  "params": {"methodId": "opencode-login"}})
+            pump(2, time.monotonic() + 30)
+            send({"jsonrpc": "2.0", "id": 3, "method": "session/new",
+                  "params": {"cwd": ctx.workspace, "mcpServers": []}})
+            st, r3 = pump(3, time.monotonic() + 120)
+            if st != "ok" or not r3 or not r3.get("result"):
+                err = json.dumps((r3 or {}).get("error", {}))[:200]
+                cat = "auth" if "auth" in err.lower() else "provider_unavailable"
+                return AdapterResult("failed", cat, "acp session/new: " + st + " " + err)
+            sid = r3["result"]["sessionId"]
+            model = ctx.task.get("model")
+            if model:
+                send({"jsonrpc": "2.0", "id": 30, "method": "session/set_config_option",
+                      "params": {"sessionId": sid, "configId": "model", "value": model}})
+                pump(30, time.monotonic() + 30)
+            send({"jsonrpc": "2.0", "id": 4, "method": "session/prompt",
+                  "params": {"sessionId": sid,
+                             "prompt": [{"type": "text", "text": ctx.task["action"]["text"]}]}})
+            st, r4 = pump(4, ctx.deadline)
+            if st == "cancelled":
+                try:
+                    send({"jsonrpc": "2.0", "method": "session/cancel",
+                          "params": {"sessionId": sid}})
+                except Exception:
+                    pass
+                return AdapterResult("failed", "timeout", "attempt cancelled or deadline exceeded",
+                                     usage=usage)
+            if st != "ok":
+                return AdapterResult("failed", "timeout", "acp prompt: " + st, usage=usage)
+            res = (r4.get("result") or {})
+            u = res.get("usage") or {}
+            if u:
+                usage["input_tokens"] = u.get("inputTokens")
+                usage["output_tokens"] = u.get("outputTokens")
+            summary = "".join(text_tail)[-2000:]
+            return AdapterResult("succeeded", summary=summary or "(no text output)", usage=usage)
+        except Exception as e:
+            return AdapterResult("failed", "worker_crash", type(e).__name__ + ": " + str(e))
+        finally:
+            if proc is not None:
+                try:
+                    if proc.poll() is None:
+                        proc.terminate()
+                        try:
+                            proc.wait(timeout=5)
+                        except Exception:
+                            proc.kill()
+                            proc.wait(timeout=5)
+                except Exception:
+                    pass
+                for stream in (proc.stdin, proc.stdout):
+                    try:
+                        if stream:
+                            stream.close()
+                    except Exception:
+                        pass
+
+    def _handle(self, ctx, m, text_tail, usage, send):
+        method = m.get("method", "")
+        params = m.get("params") or {}
+        if "id" in m and "permission" in method:
+            self._permission(ctx, m, params, send)
+            return
+        if "id" in m:
+            try:
+                send({"jsonrpc": "2.0", "id": m["id"],
+                      "error": {"code": -32601, "message": "unsupported by forge-runtime acp client"}})
+            except Exception:
+                pass
+            return
+        upd = params.get("update") or {}
+        kind = upd.get("sessionUpdate")
+        if kind == "agent_message_chunk":
+            content = upd.get("content") or {}
+            if isinstance(content, dict) and isinstance(content.get("text"), str):
+                text_tail.append(content["text"])
+                joined = "".join(text_tail)
+                if len(joined) > 12000:
+                    text_tail[:] = [joined[-8000:]]
+        elif kind == "usage_update":
+            cost = upd.get("cost") or {}
+            if isinstance(cost.get("amount"), (int, float)):
+                usage["cost_usd"] = float(cost["amount"])
+
+    def _permission(self, ctx, m, params, send):
+        store = ctx.store
+        wf_dir = store.dir
+        pending_dir = os.path.join(wf_dir, "pending")
+        os.makedirs(pending_dir, exist_ok=True)
+        tc = params.get("toolCall") or {}
+        info = {"task_id": ctx.task["id"], "attempt": ctx.attempt_n,
+                "ts": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+                "tool": tc.get("name"), "title": tc.get("title"),
+                "raw_input": _bounded(json.dumps(tc.get("rawInput") or {}), 1000),
+                "options": params.get("options")}
+        with open(os.path.join(pending_dir, ctx.task["id"] + "-" + str(ctx.attempt_n) + ".json"),
+                  "w", encoding="utf-8") as fh:
+            json.dump(info, fh)
+        if ctx.on_awaiting:
+            ctx.on_awaiting("awaiting", info)
+        limits = ctx.task.get("_limits") or {}
+        wait_s = float(limits.get("approval_timeout_s", 300))
+        decision_path = os.path.join(store.decisions_dir,
+                                     ctx.task["id"] + "-" + str(ctx.attempt_n) + ".json")
+        deadline = min(ctx.deadline, time.monotonic() + wait_s)
+        choice = None
+        while time.monotonic() < deadline:
+            if ctx.cancel_event.is_set():
+                break
+            if os.path.isfile(decision_path):
+                try:
+                    with open(decision_path, encoding="utf-8") as fh:
+                        choice = json.load(fh)
+                except Exception:
+                    choice = None
+                break
+            time.sleep(0.5)
+        option_id = None
+        if choice:
+            want = choice.get("kind")
+            for o in (params.get("options") or []):
+                if o.get("kind") == want:
+                    option_id = o.get("optionId")
+                    break
+        if ctx.on_awaiting:
+            ctx.on_awaiting("resumed", info)
+        if option_id:
+            send({"jsonrpc": "2.0", "id": m["id"],
+                  "result": {"outcome": {"outcome": "selected", "optionId": option_id}}})
+        else:
+            send({"jsonrpc": "2.0", "id": m["id"],
+                  "result": {"outcome": {"outcome": "cancelled"}}})
+            raise _ApprovalAbort("permission not granted or timed out")
+
+
+class _ApprovalAbort(Exception):
+    pass
+
+
+# ---------------- CLI ----------------
+
+def _read_plan(path):
+    if not path:
+        raise PlanError("--plan FILE required")
+    try:
+        with open(path, "rb") as fh:
+            raw = fh.read()
+    except OSError as e:
+        raise PlanError("cannot read plan file: " + str(path))
+    if len(raw) > MAX_PLAN_BYTES:
+        raise PlanError("plan file exceeds 262144 bytes")
+    try:
+        data = json.loads(raw.decode("utf-8"))
+    except Exception as e:
+        raise PlanError("plan is not valid JSON: " + str(e))
+    return validate_plan(data, len(raw))
+
+
+def _emit(obj, as_json, text=None):
+    if as_json:
+        print(json.dumps(obj, indent=2, sort_keys=True))
+    else:
+        print(text if text is not None else json.dumps(obj, indent=2, sort_keys=True))
+
+
+def _summary_text(st):
+    lines = []
+    lines.append("workflow " + str(st.get("workflow_id")) + " status=" + str(st.get("status")))
+    lines.append("strategy=" + str((st.get("strategy") or {}).get("strategy")) +
+                 " rationale=" + str((st.get("strategy") or {}).get("rationale")))
+    counts = {}
+    for t in st["tasks"].values():
+        counts[t["status"]] = counts.get(t["status"], 0) + 1
+    lines.append("tasks: " + json.dumps(counts, sort_keys=True))
+    for tid in sorted(st["tasks"].keys()):
+        t = st["tasks"][tid]
+        lines.append("  " + tid + ": " + t["status"] +
+                     (" [" + str(t.get("last_category")) + "]" if t.get("last_category") else ""))
+    lines.append("usage: " + json.dumps(st.get("usage") or {}, sort_keys=True))
+    return "\n".join(lines)
+
+
+def main(argv):
+    if not argv or argv[0] in ("-h", "--help", "help"):
+        print(__doc__)
+        return 0 if argv else 2
+    if argv[0] == "--version":
+        ver = "0.2.0-alpha.1"
+        here = os.path.dirname(os.path.abspath(__file__))
+        for cand in (os.path.join(os.path.dirname(here), "VERSION"),
+                     os.path.join(here, "VERSION"),
+                     os.path.join(os.path.dirname(os.path.dirname(here)), "VERSION")):
+            try:
+                with open(cand, encoding="utf-8") as fh:
+                    ver = fh.read().strip()
+                break
+            except OSError:
+                continue
+        print("forge-runtime " + ver)
+        return 0
+    cmd = argv[0]
+    if any(a in ("-h", "--help") for a in argv[1:]):
+        print(__doc__)
+        return 0
+    opts = {}
+    flags = set()
+    i = 1
+    if cmd == "plan" and len(argv) > 1 and argv[1] in ("explain", "dry-run", "validate"):
+        opts["mode"] = argv[1]
+        i = 2
+    while i < len(argv):
+        a = argv[i]
+        if a.startswith("--") and i + 1 < len(argv) and not argv[i + 1].startswith("--"):
+            opts[a[2:]] = argv[i + 1]
+            i += 2
+        elif a.startswith("--"):
+            flags.add(a[2:])
+            i += 1
+        else:
+            print("forge-runtime: unexpected argument: " + a, file=sys.stderr)
+            return 2
+    as_json = "json" in flags
+    try:
+        if cmd == "plan":
+            plan_path = opts.get("plan")
+            if not plan_path:
+                print("forge-runtime plan: --plan FILE required", file=sys.stderr)
+                return 2
+            plan = _read_plan(plan_path)
+            strat = select_strategy(plan)
+            facts = resource_facts(os.getcwd())
+            rdec = resource_decision(facts, plan["limits"])
+            out = {"valid": True, "workflow_id": plan["workflow_id"],
+                   "plan_digest": plan_digest(plan), "tasks": len(plan["tasks"]),
+                   "strategy": strat, "resource": {"facts": facts, "decision": rdec}}
+            mode = opts.get("mode", "explain")
+            _emit(out, as_json, "valid plan " + plan["workflow_id"] + " strategy=" +
+                  strat["strategy"] + " rationale=" + str(strat["rationale"]) +
+                  " cap=" + str(strat["cap"]) + " tasks=" + str(len(plan["tasks"])))
+            return 0
+        if cmd == "doctor":
+            cli = _find_opencode_cli()
+            ver = None
+            if cli:
+                try:
+                    r = subprocess.run([cli, "--version"], capture_output=True, text=True, timeout=10)
+                    ver = (r.stdout or r.stderr).strip().splitlines()[0][:120]
+                except Exception:
+                    ver = None
+            out = {"runtime": "forge-runtime", "schema_version": SCHEMA_VERSION,
+                   "python": sys.version.split()[0],
+                   "acp_cli": cli, "acp_cli_version": ver,
+                   "zero_cost_models": sorted(ZERO_COST_MODELS),
+                   "hard_max_parallel": HARD_MAX_PARALLEL,
+                   "resources": resource_facts(os.getcwd())}
+            _emit(out, as_json, "forge-runtime: schema=" + str(SCHEMA_VERSION) +
+                  " acp_cli=" + str(cli) + " (" + str(ver) + ")")
+            return 0
+        if cmd in ("run", "resume"):
+            plan = _read_plan(opts.get("plan", ""))
+            workspace = os.path.abspath(opts.get("workspace") or os.getcwd())
+            state_root = os.path.abspath(opts.get("state-root") or os.path.join(workspace, ".forge", "runtime-state"))
+            runtime = Runtime(plan, workspace, state_root,
+                              adapters={"fixture": FixtureAdapter(), "acp": AcpAdapter()})
+            task_by_id = {t["id"]: t for t in plan["tasks"]}
+            for t in plan["tasks"]:
+                t["_limits"] = plan["limits"]
+            runtime.store.acquire()
+            try:
+                if cmd == "resume":
+                    runtime.init_state(resume=True)
+                    confirms = opts.get("confirm-task", "").split(",") if opts.get("confirm-task") else []
+                    runtime.reconcile_resume(confirm_uncertain={c for c in confirms if c})
+                else:
+                    if os.path.isfile(runtime.store.state_path) and "force" not in flags:
+                        print("forge-runtime: state already exists; use resume (or --force to archive-replace)", file=sys.stderr)
+                        return 4
+                    runtime.init_state(resume=False)
+                def _sig(signum, frame):
+                    runtime.request_cancel("signal " + str(signum))
+                signal.signal(signal.SIGINT, _sig)
+                signal.signal(signal.SIGTERM, _sig)
+                final = runtime.run()
+            finally:
+                runtime.store.release()
+            st = runtime.store.state
+            _emit({"workflow_id": plan["workflow_id"], "final_status": final,
+                   "tasks": {k: v["status"] for k, v in st["tasks"].items()},
+                   "usage": st["usage"], "peak_active_workers": st.get("peak_active_workers")},
+                  as_json, _summary_text(st))
+            if final == "succeeded":
+                return 0
+            if final in ("blocked",):
+                return 3
+            if final in ("cancelled",):
+                return 5
+            return 1
+        if cmd == "status":
+            state_root = opts.get("state-root") or ""
+            wid = opts.get("workflow")
+            if not state_root or not wid:
+                print("forge-runtime status: --state-root and --workflow required", file=sys.stderr)
+                return 2
+            store = Store(state_root, wid)
+            if not os.path.isfile(store.state_path):
+                print("forge-runtime: no such workflow state: " + wid, file=sys.stderr)
+                return 2
+            st = store.load()
+            _emit(st, as_json, _summary_text(st))
+            return 0
+        if cmd == "cancel":
+            state_root = opts.get("state-root") or ""
+            wid = opts.get("workflow")
+            if not state_root or not wid:
+                print("forge-runtime cancel: --state-root and --workflow required", file=sys.stderr)
+                return 2
+            wdir = os.path.join(state_root, wid)
+            os.makedirs(wdir, exist_ok=True)
+            with open(os.path.join(wdir, "cancel.request"), "w", encoding="utf-8") as fh:
+                fh.write(time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()) + "\n")
+            print("cancel requested for " + wid)
+            return 0
+        if cmd in ("approve", "reject"):
+            state_root = opts.get("state-root") or ""
+            wid = opts.get("workflow")
+            tid = opts.get("task")
+            if not state_root or not wid or not tid:
+                print("forge-runtime " + cmd + ": --state-root, --workflow, --task required", file=sys.stderr)
+                return 2
+            pending_dir = os.path.join(state_root, wid, "pending")
+            matches = [f for f in os.listdir(pending_dir) if f.startswith(tid + "-")] if os.path.isdir(pending_dir) else []
+            if not matches:
+                print("forge-runtime: no pending permission request for task " + tid, file=sys.stderr)
+                return 2
+            dec_name = sorted(matches)[-1]
+            dec_dir = os.path.join(state_root, wid, "decisions")
+            os.makedirs(dec_dir, exist_ok=True)
+            kind = "allow_once" if cmd == "approve" else "reject_once"
+            with open(os.path.join(dec_dir, dec_name), "w", encoding="utf-8") as fh:
+                json.dump({"kind": kind, "source": "forge-runtime CLI"}, fh)
+            print(cmd + " decision recorded for " + dec_name)
+            return 0
+        if cmd == "cleanup":
+            state_root = os.path.abspath(opts.get("state-root") or "")
+            wid = opts.get("workflow")
+            if not state_root or not wid or not ID_RE.match(wid):
+                print("forge-runtime cleanup: --state-root and valid --workflow required", file=sys.stderr)
+                return 2
+            wdir = os.path.join(state_root, wid)
+            if os.path.realpath(wdir).split(os.sep)[:len(state_root.split(os.sep))] != state_root.split(os.sep):
+                print("forge-runtime: refusing path outside state root", file=sys.stderr)
+                return 2
+            if not os.path.isdir(wdir):
+                print("forge-runtime: nothing to clean")
+                return 0
+            store = Store(state_root, wid)
+            try:
+                store.acquire()
+            except LockConflict:
+                print("forge-runtime: coordinator active; refusing cleanup", file=sys.stderr)
+                return 4
+            store.release()
+            shutil.rmtree(wdir)
+            print("cleaned " + wdir)
+            return 0
+        print("forge-runtime: unknown command: " + cmd, file=sys.stderr)
+        return 2
+    except PlanError as e:
+        print("forge-runtime: " + str(e), file=sys.stderr)
+        return 2
+    except LockConflict as e:
+        print("forge-runtime: " + str(e), file=sys.stderr)
+        return 4
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))
+

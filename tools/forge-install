@@ -31,7 +31,7 @@ import sys
 import tempfile
 import time
 
-BIN_TOOLS = ["forge-state", "forge-authz", "forge-skills"]
+BIN_TOOLS = ["forge-state", "forge-authz", "forge-skills", "forge-runtime"]
 STATE_DIR = ".forge"
 
 
@@ -99,6 +99,17 @@ def build_plan(source):
     readme = os.path.join(source, "README.md")
     if os.path.isfile(readme):
         plan.append((readme, os.path.join("forge", "README.md")))
+    # Runtime documentation + examples ship under forge/ so installed
+    # agents can discover the plan schema without the repository.
+    for rel in ("docs/runtime.md", "docs/adr-runtime.md"):
+        doc = os.path.join(repo_root(), rel)
+        if os.path.isfile(doc):
+            plan.append((doc, os.path.join("forge", rel)))
+    examples_dir = os.path.join(repo_root(), "examples")
+    if os.path.isdir(examples_dir):
+        for f in sorted(os.listdir(examples_dir)):
+            if f.endswith(".json"):
+                plan.append((os.path.join(examples_dir, f), os.path.join("forge", "examples", f)))
     for tool in BIN_TOOLS:
         src = os.path.join(repo_root(), "tools", tool)
         if os.path.isfile(src):

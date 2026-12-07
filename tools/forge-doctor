@@ -92,8 +92,23 @@ def detect():
             warnings.append("low free disk: " + str(round(free_gb, 1)) + " GB")
     except Exception:
         pass
+    runtime = {"present": False, "path": None, "version": None, "schema_version": None}
+    sibling = os.path.join(os.path.dirname(os.path.abspath(__file__)), "forge-runtime")
+    if os.path.isfile(sibling):
+        runtime["present"] = True
+        runtime["path"] = sibling
+        try:
+            import subprocess as _sp
+            v = _sp.run([sibling, "--version"], capture_output=True, text=True, timeout=10)
+            runtime["version"] = (v.stdout or "").strip() or None
+            d = _sp.run([sibling, "doctor", "--json"], capture_output=True, text=True, timeout=15)
+            if d.returncode == 0:
+                runtime["schema_version"] = json.loads(d.stdout).get("schema_version")
+        except Exception:
+            pass
     return {
         "tool": "forge-doctor/1",
+        "runtime": runtime,
         "binaries": binaries,
         "bundled_servers": bundled,
         "config": config_summary(config_dir),
@@ -113,6 +128,8 @@ def main(argv):
         print(json.dumps(report, indent=2))
     else:
         print("FORGE doctor - OpenCode environment detection")
+        rt = report.get("runtime") or {}
+        print("forge-runtime: present=" + str(rt.get("present")) + " version=" + str(rt.get("version")) + " schema=" + str(rt.get("schema_version")))
         for name, info in report["binaries"].items():
             print("binary " + name + ": " + str(info["version"]) + " (" + str(info["path"]) + ")")
         for b in report["bundled_servers"]:

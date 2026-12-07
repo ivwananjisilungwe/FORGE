@@ -93,7 +93,7 @@ class TestInstallerSecurity(unittest.TestCase):
         r = self.install()
         self.assertEqual(r.returncode, 0, r.stderr)
         r = run([sys.executable, INSTALL, "status", "--dest", self.dest, "--json"])
-        self.assertEqual(json.loads(r.stdout)["ok"], 35)
+        self.assertEqual(json.loads(r.stdout)["ok"], 40)
 
     def test_provider_and_default_agent_config_preserved(self):
         os.makedirs(self.dest)
