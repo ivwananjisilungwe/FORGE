@@ -23,6 +23,7 @@ unstable/dev), UNSUPPORTED (shown not to work for the stated purpose).
 | Provider/model config (providerID/modelID, per-agent model:) | VERIFIED supported, intentionally unused | Distributable agents omit model pins; users keep own providers |
 | Direct OpenCode DB schema dependence | UNSUPPORTED (by design) | forge-doctor never reads the DB; avoids schema coupling |
 
+| forge-verify (P06) | VERIFIED (Linux, offline) | Typed plans, operator policy templates, digest-bound evidence; stdlib only |
 | forge-context (P04) | VERIFIED (Linux) | Offline lexical index/packs; stdlib only; no provider calls |
 
 Detection: tools/forge-doctor implements this matrix at runtime

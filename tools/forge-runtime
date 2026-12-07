@@ -61,7 +61,7 @@ LIMIT_KEYS = {"max_parallel", "deadline_s", "spend_cap_usd", "fail_fast",
               "approval_timeout_s", "approval_mode", "intelligence", "load_soft_mult", "load_hard_mult",
               "mem_min_pct", "disk_min_gb"}
 TASK_KEYS = {"id", "description", "depends_on", "adapter", "action", "scope",
-             "acceptance", "timeout_s", "max_attempts", "idempotent", "model", "context", "route", "work_class"}
+             "acceptance", "timeout_s", "max_attempts", "idempotent", "model", "context", "route", "work_class", "verify"}
 SCOPE_KEYS = {"read_only", "read_paths", "write_paths"}
 ACCEPT_KEYS = {"kind", "argv", "path"}
 FIXTURE_KINDS = {"write_file", "append_file", "mkdir", "sleep", "fail", "increment", "increment_sleep", "flaky"}
@@ -305,6 +305,16 @@ def validate_plan(raw, raw_bytes_len=None):
             nt["route"] = t["route"]
         if t.get("work_class") is not None:
             nt["work_class"] = t["work_class"]
+        verify_spec = t.get("verify")
+        if verify_spec is not None:
+            if not isinstance(verify_spec, dict):
+                raise PlanError(where + ": verify must be an object")
+            _check_keys(verify_spec, {"plan", "required"}, where + ".verify")
+            verify_spec = {"plan": _rel_path(verify_spec.get("plan"), where + ".verify.plan"),
+                           "required": verify_spec.get("required", True)}
+            if not isinstance(verify_spec["required"], bool):
+                raise PlanError(where + ".verify.required must be boolean")
+            nt["verify"] = verify_spec
         route = t.get("route")
         if route is not None and (not isinstance(route, str) or not ID_RE.match(route)):
             raise PlanError(where + ": route invalid")
@@ -774,6 +784,54 @@ def _load_intelligence():
     return _INTEL_MODULE
 
 
+_VERIFY_MODULE = None
+
+
+def _load_verify_module():
+    global _VERIFY_MODULE
+    if _VERIFY_MODULE is not None:
+        return _VERIFY_MODULE
+    import importlib.machinery
+    here = os.path.dirname(os.path.abspath(__file__))
+    cand = os.path.join(here, "forge-verify")
+    loader = importlib.machinery.SourceFileLoader("forge_verify_rt", cand)
+    _VERIFY_MODULE = loader.load_module()
+    return _VERIFY_MODULE
+
+
+def _verify_binding(runtime, task, snap_at_dispatch=None):
+    spec = task.get("verify") or {}
+    try:
+        vmod = _load_verify_module()
+        rel = spec.get("plan")
+        ppath = _safe_join(runtime.workspace, rel)
+        with open(ppath, encoding="utf-8") as fh:
+            plan = json.load(fh)
+        vmod.validate_plan(plan)
+        sdir = vmod.state_base(runtime.workspace,
+                               os.environ.get("FORGE_VERIFY_STATE") or None)
+        bundle = vmod.load_bundle(sdir, plan["plan_id"])
+        if bundle.get("plan_digest") != vmod.plan_digest(plan):
+            return False, "verify evidence plan digest mismatch"
+        pol = vmod.load_policy(os.environ.get("FORGE_VERIFY_POLICY") or None)
+        if bundle.get("policy_fingerprint") != vmod.policy_fingerprint(pol):
+            return False, "verify evidence stale: policy fingerprint changed"
+        if snap_at_dispatch is not None:
+            bs = bundle.get("snapshot") or {}
+            if bs.get("head") != snap_at_dispatch.get("head") or bs.get("dirty_digest") != snap_at_dispatch.get("dirty_digest"):
+                return False, "verify evidence stale: source changed since dispatch snapshot"
+        else:
+            fresh, reasons = vmod.freshness(bundle, runtime.workspace, pol)
+            if not fresh:
+                return False, "verify evidence stale: " + "; ".join(reasons)
+        reqs = bundle.get("requirements", {})
+        if any(v.get("verdict") != "pass" for v in reqs.values()):
+            return False, "verify evidence has non-passing requirements"
+        return True, bundle.get("attempt_id", "")
+    except Exception as e:
+        return False, "verify evidence unavailable: " + type(e).__name__
+
+
 class Runtime:
     def __init__(self, plan, workspace, state_root, adapters=None, clock=None, rand=None):
         self.plan = plan
@@ -1010,6 +1068,12 @@ class Runtime:
         task["_limits"] = self.plan["limits"]
         ctx = Ctx(self.workspace, self.store, task, attempt_n, cancel_ev, on_awaiting)
         ctx.context_text = None
+        ctx.verify_snapshot = None
+        if task.get("verify"):
+            try:
+                ctx.verify_snapshot = _load_verify_module().snapshot(self.workspace)
+            except Exception:
+                ctx.verify_snapshot = None
         ctx.context_pack = task.get("context")
         if ctx.context_pack:
             text, reason = _load_context_pack(self.workspace, ctx.context_pack["pack"], task["id"])
@@ -1077,6 +1141,16 @@ class Runtime:
             except Exception as _e:
                 if result is None:
                     result = AdapterResult("failed", "validation", "intelligence unavailable: " + type(_e).__name__ + ": " + str(_e)[:150])
+        if task.get("verify") and result is None:
+            _vok, _vdetail = _verify_binding(self, task, getattr(ctx, "verify_snapshot", None))
+            if not _vok:
+                if (task.get("verify") or {}).get("required", True):
+                    result = AdapterResult("failed", "validation", _vdetail)
+                else:
+                    self.store.event({"event": "verify_declined_optional", "task_id": tid,
+                                      "attempt": attempt_n, "detail": _vdetail})
+            else:
+                ctx.verify_attempt_id = _vdetail
         adapter = self.adapters.get(task["adapter"])
         try:
             if result is not None:
@@ -1116,6 +1190,10 @@ class Runtime:
                     pass
             elif result.status == "succeeded":
                 ok, detail = run_acceptance(task, self.workspace)
+                if ok and task.get("verify"):
+                    _vrec = self._attempt_rec(tid)
+                    if _vrec is not None and getattr(ctx, "verify_attempt_id", None):
+                        _vrec["verify_attempt_id"] = ctx.verify_attempt_id
                 if ok:
                     self._finish_attempt(tid, "succeeded", None, result.summary, result.usage)
                     self.store.state["tasks"][tid]["accepted"] = True

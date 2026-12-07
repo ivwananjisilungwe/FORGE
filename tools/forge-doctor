@@ -128,6 +128,7 @@ def detect():
         "tool": "forge-doctor/1",
         "context": _sibling_tool("forge-context"),
         "intelligence": _sibling_tool("forge-intelligence"),
+        "verify": _sibling_tool("forge-verify"),
         "runtime": runtime,
         "binaries": binaries,
         "bundled_servers": bundled,
@@ -152,6 +153,8 @@ def main(argv):
         print("forge-context: present=" + str(ct.get("present")) + " version=" + str(ct.get("version")))
         it = report.get("intelligence") or {}
         print("forge-intelligence: present=" + str(it.get("present")) + " version=" + str(it.get("version")) + " schema=" + str(it.get("schema_version")))
+        vt = report.get("verify") or {}
+        print("forge-verify: present=" + str(vt.get("present")) + " version=" + str(vt.get("version")) + " schema=" + str(vt.get("schema_version")))
         rt = report.get("runtime") or {}
         print("forge-runtime: present=" + str(rt.get("present")) + " version=" + str(rt.get("version")) + " schema=" + str(rt.get("schema_version")))
         for name, info in report["binaries"].items():
