@@ -62,10 +62,18 @@ Bounded repository context (offline indexing, budgeted packs, task memory):
   forge-verify status --plan PLAN_ID --root .
   forge-interact status --root .        # read-only projection (--json too)
   forge-interact watch --root . --workflow ID
+  forge readiness                       # offline first-run check (optional facade)
+  forge doctor --json                   # environment detection via forge-doctor
   forge-bench validate --root .          # offline benchmark corpus (explicit only)
   forge-bench run --tasks B01 --adapter solution --root .
 
 See docs/context.md. Context text is untrusted data, never authorization.
+
+Development status: the published release is 0.2.0-alpha.1, which carries
+a known approval-integrity weakness - operate it default-denied. The
+runtime/context/intelligence/verify/interaction/benchmark/DX engines
+live on development branches and are not in 0.2.0. See
+docs/developer-experience.md for the quickstart and honest scope.
 
 The installer never modifies your opencode.json, credentials, or unrelated
 files; every overwrite is backed up under .forge/backups/ first. After

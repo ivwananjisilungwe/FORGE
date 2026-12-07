@@ -1,0 +1,23 @@
+name: Compatibility report
+description: Host/version/environment mismatch with sanitized diagnostics
+title: "compat: "
+labels: ["compatibility"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Attach a `forge diagnose --out ./diag` bundle if you can.
+        Never paste credentials, tokens, session logs, or raw config files.
+  - type: input
+    id: host
+    attributes: {label: "OpenCode host + version", placeholder: "e.g. opencode-rune 2.x on Ubuntu 24.04"}
+    validations: {required: true}
+  - type: dropdown
+    id: symptom
+    attributes:
+      label: Symptom
+      options: ["agent not discovered", "tool missing or version mismatch", "quota/eligibility", "install/update conflict", "state corruption", "other"]
+  - type: textarea
+    id: details
+    attributes: {label: "What happened (sanitized)", description: "Expected vs actual; include exact command and exit code."}
+    validations: {required: true}

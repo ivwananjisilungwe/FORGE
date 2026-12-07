@@ -2,6 +2,34 @@
 
 All notable changes to FORGE. Format: Keep a Changelog; Versioning: SemVer.
 
+## [0.9.0-alpha.1] - 2026-12-07
+
+Developer-experience preview: optional thin `forge` facade
+(readiness, doctor delegation, inventory, advisory project
+inspection, docs lookup, lifecycle dry-run plan, opt-in diagnostic
+bundle), first-run onboarding docs, and the completed P08 live
+benchmark adapter (real ACP dispatch via forge-runtime with
+decide/reservation gates; fake transport never promoted to live).
+Live journeys remain quota-blocked at qualification time; no
+competitive or live-superiority claims are made.
+
+### Added
+- tools/forge facade with validated-argv delegation to the existing
+  engines; offline readiness projection (no model calls, no state
+  creation); bounded redacted diagnostic bundles.
+- docs/developer-experience.md: quickstart, daily-coding paths,
+  troubleshooting tree, opt-in migration/rollback procedure.
+
+### Fixed
+- forge-runtime ACP reader: raw-fd buffering (select+readline could
+  strand complete peer messages until deadline).
+
+### Known limitations
+- Published 0.2.0 retains its approval-integrity warning until the
+  S01 correction is release-qualified.
+- Live qualification (S01 human TTY, Track-A pilot/full matrix,
+  P09 live journeys) pending free-quota availability.
+
 ## [0.5.0-alpha.1] - 2026-12-07
 
 FORGE benchmark engine: manifest-driven B01-B12 corpus with positive/

@@ -16,7 +16,7 @@ import shutil
 import subprocess
 import sys
 
-BIN_TOOLS = ["forge-state", "forge-authz", "forge-skills", "forge-runtime", "forge-context", "forge-intelligence", "forge-verify", "forge-interact", "forge-bench"]
+BIN_TOOLS = ["forge-state", "forge-authz", "forge-skills", "forge-runtime", "forge-context", "forge-intelligence", "forge-verify", "forge-interact", "forge-bench", "forge", "forge-doctor"]
 
 
 def sha256(path):
@@ -58,7 +58,10 @@ def build_plan(source):
     readme = os.path.join(source, "README.md")
     if os.path.isfile(readme):
         plan.append((readme, os.path.join("forge", "README.md")))
-    for rel in ("docs/runtime.md", "docs/adr-runtime.md", "docs/context.md", "docs/adr-context.md", "docs/intelligence.md", "docs/adr-intelligence.md", "docs/verify.md", "docs/interact.md", "docs/adr-interact.md", "docs/benchmark.md", "docs/adr-benchmark.md"):
+    version_file = os.path.join(repo_root(), "VERSION")
+    if os.path.isfile(version_file):
+        plan.append((version_file, os.path.join("forge", "VERSION")))
+    for rel in ("docs/runtime.md", "docs/adr-runtime.md", "docs/context.md", "docs/adr-context.md", "docs/intelligence.md", "docs/adr-intelligence.md", "docs/verify.md", "docs/interact.md", "docs/adr-interact.md", "docs/benchmark.md", "docs/adr-benchmark.md", "docs/developer-experience.md", "docs/adr-developer-experience.md"):
         doc = os.path.join(root, rel)
         if os.path.isfile(doc):
             plan.append((doc, os.path.join("forge", rel)))
