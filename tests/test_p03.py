@@ -404,14 +404,31 @@ class TestSecurity(RuntimeCase):
 
 class TestBudgetResource(RuntimeCase):
     def test_resource_pause_blocks_dispatch(self):
-        # mem_min_pct at the schema maximum cannot be satisfied here: dispatch pauses, deadline blocks it.
-        t = base_task("a")
-        p = plan([t], limits={"mem_min_pct": 90, "deadline_s": 3})
-        start = time.monotonic()
-        r = self.run_plan(p)
-        self.assertIn(r.returncode, (1, 3))
-        self.assertLess(time.monotonic() - start, 30)
-        self.assertFalse(os.path.exists(os.path.join(self.ws, "a.txt")))
+        # Deterministic: exercise the admission function with injected facts
+        # (machine-dependent thresholds must not gate CI).
+        import importlib.machinery
+        loader = importlib.machinery.SourceFileLoader("forge_runtime", RUNTIME)
+        mod = loader.load_module()
+        limits = {"load_soft_mult": 1.0, "load_hard_mult": 2.0, "mem_min_pct": 10, "disk_min_gb": 1}
+        hard = mod.resource_decision(
+            {"cpu_count": 8, "load1": 999.0, "mem_available_pct": 50.0, "disk_free_gb": 100.0}, limits)
+        self.assertTrue(hard["paused"])
+        self.assertIn("load_hard", hard["reasons"])
+        mem = mod.resource_decision(
+            {"cpu_count": 8, "load1": 0.1, "mem_available_pct": 1.0, "disk_free_gb": 100.0}, limits)
+        self.assertTrue(mem["paused"])
+        self.assertIn("memory_low", mem["reasons"])
+        disk = mod.resource_decision(
+            {"cpu_count": 8, "load1": 0.1, "mem_available_pct": 90.0, "disk_free_gb": 0.0}, limits)
+        self.assertTrue(disk["paused"])
+        self.assertIn("disk_low", disk["reasons"])
+        soft = mod.resource_decision(
+            {"cpu_count": 8, "load1": 12.0, "mem_available_pct": 90.0, "disk_free_gb": 100.0}, limits)
+        self.assertFalse(soft["paused"])
+        self.assertEqual(soft["cap"], 1)
+        none = mod.resource_decision(
+            {"cpu_count": 8, "load1": None, "mem_available_pct": None, "disk_free_gb": None}, limits)
+        self.assertFalse(none["paused"])
 
     def test_unknown_usage_recorded(self):
         r = self.run_plan(plan([base_task("a")]))
