@@ -66,22 +66,28 @@ def config_summary(config_dir):
     return summary
 
 
-def _sibling_tool(name):
-    sib = os.path.join(os.path.dirname(os.path.abspath(__file__)), name)
+def _probe_sibling(sib):
+    """One bounded probe pair (--version then doctor --json) for a tool path."""
     info = {"present": False, "path": None, "version": None, "schema_version": None}
-    if os.path.isfile(sib):
-        info["present"] = True
-        info["path"] = sib
-        try:
-            import subprocess as _spx
-            v = _spx.run([sib, "--version"], capture_output=True, text=True, timeout=10)
-            info["version"] = (v.stdout or "").strip() or None
-            d = _spx.run([sib, "doctor", "--json"], capture_output=True, text=True, timeout=15)
-            if d.returncode == 0:
-                info["schema_version"] = json.loads(d.stdout).get("schema_version")
-        except Exception:
-            pass
+    if not os.path.isfile(sib):
+        return info
+    info["present"] = True
+    info["path"] = sib
+    try:
+        import subprocess as _spx
+        v = _spx.run([sib, "--version"], capture_output=True, text=True, timeout=6)
+        info["version"] = (v.stdout or "").strip() or None
+        d = _spx.run([sib, "doctor", "--json"], capture_output=True, text=True, timeout=8)
+        if d.returncode == 0:
+            info["schema_version"] = json.loads(d.stdout).get("schema_version")
+    except Exception:
+        pass
     return info
+
+
+def _sibling_tool(name):
+    """Probe one sibling tool (deduplicated by path, bounded timeout)."""
+    return _probe_sibling(os.path.join(os.path.dirname(os.path.abspath(__file__)), name))
 
 
 def detect():
@@ -110,28 +116,35 @@ def detect():
             warnings.append("low free disk: " + str(round(free_gb, 1)) + " GB")
     except Exception:
         pass
-    runtime = {"present": False, "path": None, "version": None, "schema_version": None}
-    sibling = os.path.join(os.path.dirname(os.path.abspath(__file__)), "forge-runtime")
-    if os.path.isfile(sibling):
-        runtime["present"] = True
-        runtime["path"] = sibling
-        try:
-            import subprocess as _sp
-            v = _sp.run([sibling, "--version"], capture_output=True, text=True, timeout=10)
-            runtime["version"] = (v.stdout or "").strip() or None
-            d = _sp.run([sibling, "doctor", "--json"], capture_output=True, text=True, timeout=15)
-            if d.returncode == 0:
-                runtime["schema_version"] = json.loads(d.stdout).get("schema_version")
-        except Exception:
-            pass
+    # Probe all sibling tools in parallel with bounded per-probe timeouts;
+    # each tool is probed exactly once (deduplicated by resolved path).
+    tool_names = ("forge-context", "forge-intelligence", "forge-verify",
+                  "forge-interact", "forge-bench", "forge-runtime")
+    from concurrent.futures import ThreadPoolExecutor
+    probes = {}
+    seen_paths = {}
+    with ThreadPoolExecutor(max_workers=6) as _ex:
+        futs = {}
+        for name in tool_names:
+            sib = os.path.join(os.path.dirname(os.path.abspath(__file__)), name)
+            rp = os.path.realpath(sib)
+            if rp in seen_paths:
+                futs[name] = None
+                continue
+            seen_paths[rp] = name
+            futs[name] = _ex.submit(_probe_sibling, sib)
+        for name, fut in futs.items():
+            probes[name] = fut.result() if fut is not None else dict(seen_present=False)
+    runtime = probes["forge-runtime"]
+    facade_present = os.path.isfile(os.path.join(os.path.dirname(os.path.abspath(__file__)), "forge"))
     return {
         "tool": "forge-doctor/1",
-        "context": _sibling_tool("forge-context"),
-        "intelligence": _sibling_tool("forge-intelligence"),
-        "verify": _sibling_tool("forge-verify"),
-        "interact": _sibling_tool("forge-interact"),
-        "bench": _sibling_tool("forge-bench"),
-        "facade": {"present": os.path.isfile(os.path.join(os.path.dirname(os.path.abspath(__file__)), "forge")),
+        "context": probes["forge-context"],
+        "intelligence": probes["forge-intelligence"],
+        "verify": probes["forge-verify"],
+        "interact": probes["forge-interact"],
+        "bench": probes["forge-bench"],
+        "facade": {"present": facade_present,
                    "path": os.path.join(os.path.dirname(os.path.abspath(__file__)), "forge")},
         "runtime": runtime,
         "binaries": binaries,

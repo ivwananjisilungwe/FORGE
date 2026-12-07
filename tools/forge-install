@@ -26,12 +26,13 @@ import hashlib
 import json
 import os
 import shutil
+import stat
 import subprocess
 import sys
 import tempfile
 import time
 
-BIN_TOOLS = ["forge-state", "forge-authz", "forge-skills", "forge-runtime", "forge-context", "forge-intelligence", "forge-verify", "forge-interact", "forge-bench", "forge", "forge-doctor"]
+BIN_TOOLS = ["forge-state", "forge-authz", "forge-skills", "forge-runtime", "forge-context", "forge-intelligence", "forge-verify", "forge-interact", "forge-bench", "forge", "forge-doctor", "forge-policy", "forge-secretscan"]
 STATE_DIR = ".forge"
 
 
@@ -104,7 +105,7 @@ def build_plan(source):
         plan.append((version_file, os.path.join("forge", "VERSION")))
     # Runtime documentation + examples ship under forge/ so installed
     # agents can discover the plan schema without the repository.
-    for rel in ("docs/runtime.md", "docs/adr-runtime.md", "docs/context.md", "docs/adr-context.md", "docs/intelligence.md", "docs/adr-intelligence.md", "docs/verify.md", "docs/interact.md", "docs/adr-interact.md", "docs/benchmark.md", "docs/adr-benchmark.md", "docs/developer-experience.md", "docs/adr-developer-experience.md"):
+    for rel in ("docs/runtime.md", "docs/adr-runtime.md", "docs/context.md", "docs/adr-context.md", "docs/intelligence.md", "docs/adr-intelligence.md", "docs/verify.md", "docs/interact.md", "docs/adr-interact.md", "docs/benchmark.md", "docs/adr-benchmark.md", "docs/developer-experience.md", "docs/adr-developer-experience.md", "docs/adr-security.md"):
         doc = os.path.join(repo_root(), rel)
         if os.path.isfile(doc):
             plan.append((doc, os.path.join("forge", rel)))
@@ -154,6 +155,29 @@ def manifest_path(dest):
     return os.path.join(dest, STATE_DIR, "manifest.json")
 
 
+def manifest_digest(manifest):
+    """Digest over the sorted manifest file entries (tamper detection)."""
+    h = hashlib.sha256()
+    for rel, digest in sorted((manifest or {}).get("files", {}).items()):
+        h.update(rel.encode("utf-8", "replace"))
+        h.update(b"\x00")
+        h.update(str(digest).encode("ascii", "replace"))
+    return h.hexdigest()
+
+
+def read_manifest(dest):
+    """Read manifest; return None when absent or tampered (digest mismatch)."""
+    m = read_json(manifest_path(dest), None)
+    if m is None:
+        return None
+    files = m.get("files")
+    if not isinstance(files, dict):
+        return None
+    if m.get("manifest_digest") != manifest_digest(m):
+        return None
+    return m
+
+
 def safe_rel(dest, rel):
     """True when rel is a normal relative path that stays inside dest."""
     if not isinstance(rel, str) or not rel or rel.startswith("/") or "\\" in rel:
@@ -163,7 +187,18 @@ def safe_rel(dest, rel):
         return False
     target = os.path.realpath(os.path.join(dest, rel))
     root = os.path.realpath(dest)
-    return target == root or target.startswith(root + os.sep)
+    if not (target == root or target.startswith(root + os.sep)):
+        return False
+    # Hardlink guard: a pre-existing regular file with nlink > 1 shares its
+    # inode with some other path (possibly outside dest); overwriting it
+    # would mutate data outside the managed tree. Refuse such targets.
+    try:
+        st = os.stat(os.path.join(dest, rel))
+        if stat.S_ISREG(st.st_mode) and st.st_nlink > 1:
+            return False
+    except OSError:
+        pass
+    return True
 
 
 def emit(opts, payload, text):
@@ -205,7 +240,7 @@ def plan_actions(opts, manifest):
 
 
 def do_install(opts, updating):
-    manifest = read_json(manifest_path(opts["dest"]), None)
+    manifest = read_manifest(opts["dest"])
     if updating and not manifest:
         print("forge-install: nothing installed at " + opts["dest"], file=sys.stderr)
         return 1
@@ -263,7 +298,8 @@ def do_install(opts, updating):
         return 1
     write_json(manifest_path(opts["dest"]), {
         "tool": "forge-install/1", "version": version(), "mode": opts["mode"],
-        "dest": opts["dest"], "installed_at": ts, "files": written})
+        "dest": opts["dest"], "installed_at": ts, "files": written,
+        "manifest_digest": manifest_digest({"files": written})})
     payload["written"] = len(written)
     payload["backup"] = ts if os.path.isdir(backup_root) else None
     emit(opts, payload, "installed " + str(len(written)) + " files (v" + version() + ") into " + opts["dest"] +
@@ -272,7 +308,7 @@ def do_install(opts, updating):
 
 
 def do_uninstall(opts):
-    manifest = read_json(manifest_path(opts["dest"]), None)
+    manifest = read_manifest(opts["dest"])
     if not manifest:
         print("forge-install: nothing installed at " + opts["dest"], file=sys.stderr)
         return 1
@@ -330,7 +366,7 @@ def do_rollback(opts):
     if info is None:
         print("forge-install: backup " + chosen + " is unreadable", file=sys.stderr)
         return 1
-    manifest = read_json(manifest_path(opts["dest"]), None) or {"files": {}}
+    manifest = read_manifest(opts["dest"]) or {"files": {}}
     restored, removed = [], []
     for rel, digest in sorted(info.get("files", {}).items()):
         if not safe_rel(opts["dest"], rel):
@@ -365,7 +401,7 @@ def do_rollback(opts):
 
 
 def do_status(opts):
-    manifest = read_json(manifest_path(opts["dest"]), None)
+    manifest = read_manifest(opts["dest"])
     if not manifest:
         emit(opts, {"dest": opts["dest"], "installed": False}, "not installed: " + opts["dest"])
         return 0

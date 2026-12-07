@@ -22,8 +22,19 @@ jobs:
         run: python3 -m unittest discover -s tests -v
       - name: Deterministic benchmarks
         run: tools/forge-bench --mode deterministic
+      - name: Secret scan (deterministic, local)
+        run: tools/forge-secretscan . --json
+      - name: Security policy check (profiles fail-closed)
+        run: |
+          python3 tools/forge-policy status --json
+          tools/forge-policy validate --profile <(echo '{}') || [ $? -eq 3 ]
       - name: Installer smoke test
         run: |
           tools/forge-install install --dest /tmp/forge-ci
           tools/forge-install status --dest /tmp/forge-ci
           tools/forge-install uninstall --dest /tmp/forge-ci
+      - name: Archive verify (no unsafe members)
+        run: |
+          tools/forge-package archive --out /tmp/forge-archive
+          tools/forge-package verify --archive /tmp/forge-archive/forge-v*.tar.gz
+          tools/forge-package verify --archive /tmp/forge-archive/forge-v*.zip

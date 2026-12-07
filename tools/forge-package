@@ -12,6 +12,7 @@ Usage:
 Exit: 0 ok, 1 verification failure, 2 usage.
 """
 import hashlib
+import json
 import os
 import shutil
 import sys
@@ -30,7 +31,7 @@ PUBLIC_ALLOWLIST = [
     "distribution",
     "tools",
     "tests/test_p01.py", "tests/test_p02.py", "tests/test_p02r.py", "tests/test_p03.py",
-    "examples", "docs/runtime.md", "docs/adr-runtime.md", "docs/context.md", "docs/adr-context.md", "docs/intelligence.md", "docs/adr-intelligence.md", "docs/verify.md", "docs/interact.md", "docs/adr-interact.md", "docs/benchmark.md", "docs/adr-benchmark.md", "docs/developer-experience.md", "docs/adr-developer-experience.md", "tests/test_p06.py", "tests/test_p07.py", "tests/test_p08.py", "tests/test_p09.py",
+    "examples", "docs/runtime.md", "docs/adr-runtime.md", "docs/context.md", "docs/adr-context.md", "docs/intelligence.md", "docs/adr-intelligence.md", "docs/verify.md", "docs/interact.md", "docs/adr-interact.md", "docs/benchmark.md", "docs/adr-benchmark.md", "docs/developer-experience.md", "docs/adr-developer-experience.md", "docs/adr-security.md", "tests/test_p06.py", "tests/test_p07.py", "tests/test_p08.py", "tests/test_p09.py", "tests/test_p10.py",
     "tests/benchmarks",
     "docs/compatibility-matrix.md", "docs/permissions.md", "docs/install.md", "docs/skills-provenance.md",
     "docs/troubleshooting.md", "docs/third-party-notices.md",
@@ -89,6 +90,36 @@ def sha256(path):
     return h.hexdigest()
 
 
+def component_manifest(out_dir, files, tar_sha, zip_sha):
+    """Lightweight machine-readable component/dependency manifest (P10).
+
+    Accurate scope: lists the shipped components and declares that FORGE
+    has zero third-party runtime dependencies (Python stdlib only). No
+    fake signatures; digests are integrity evidence, not identity.
+    """
+    tools = sorted(f for f in files if f.startswith("tools/") and "/" not in f[len("tools/"):])
+    docs = sorted(f for f in files if f.startswith("docs/"))
+    return {
+        "schema_version": 1,
+        "component": "forge",
+        "version": version(),
+        "source": {"method": "forge-package export_tree from repo",
+                   "allowlist": len(files),
+                   "python_dependencies": "stdlib-only",
+                   "third_party_runtime_dependencies": [],
+                   "third_party_runtime_dependency_count": 0},
+        "contents": {"files": len(files),
+                     "tools": tools,
+                     "docs": docs,
+                     "tests": sorted(f for f in files if f.startswith("tests/"))},
+        "archives": ({"tar.gz": {"sha256": tar_sha}, "zip": {"sha256": zip_sha}}
+                     if tar_sha else None),
+        "integrity_note": "sha256 digests prove consistency, not signing identity; "
+                          "archive member manifest declares tree identity only; "
+                          "authoritative archive hashes are in the external SHA256SUMS.txt",
+    }
+
+
 def safe_member(name, prefix):
     if name.startswith("/") or ".." in name.split("/"):
         return False
@@ -104,6 +135,17 @@ def build_archive(out_dir):
     files = export_tree(base)
     tar_path = os.path.join(out_dir, prefix + ".tar.gz")
     zip_path = os.path.join(out_dir, prefix + ".zip")
+    # component manifest is generated (not part of the repo tree); it is
+    # written into the exported tree so the archives carry it
+    comp_path = os.path.join(base, "COMPONENTS.json")
+    # The member copy cannot contain its own archive hash (self-referential);
+    # it declares tree identity only. Authoritative archive digests live in
+    # the external SHA256SUMS.txt / COMPONENTS.json next to the archives.
+    comp_manifest = component_manifest(out_dir, files, None, None)
+    with open(comp_path, "w", encoding="utf-8") as fh:
+        json.dump(comp_manifest, fh, indent=2, sort_keys=True)
+        fh.write(chr(10))
+    files = sorted(set(files) | {"COMPONENTS.json"})
     # Deterministic archives: stable member order, zeroed ownership/timestamps,
     # no duplicate members (each file added exactly once).
     import gzip as _gzip
@@ -138,34 +180,74 @@ def build_archive(out_dir):
             zi.external_attr = ((0o755 if os.access(src, os.X_OK) else 0o644) | 0x8000) << 16
             with open(src, "rb") as fh:
                 zf.writestr(zi, fh.read())
-    lines = [sha256(tar_path) + "  " + os.path.basename(tar_path),
-             sha256(zip_path) + "  " + os.path.basename(zip_path)]
+    tar_sha = sha256(tar_path)
+    zip_sha = sha256(zip_path)
+    # The authoritative COMPONENTS.json (with real archive digests) lives
+    # next to the archives, outside the member tree; the member copy inside
+    # the archive keeps archives=null (tree identity only, reproducible).
+    comp_manifest = component_manifest(out_dir, [f for f in files if f != "COMPONENTS.json"],
+                                       tar_sha, zip_sha)
+    external_comp = os.path.join(out_dir, "COMPONENTS.json")
+    with open(external_comp, "w", encoding="utf-8") as fh:
+        json.dump(comp_manifest, fh, indent=2, sort_keys=True)
+        fh.write(chr(10))
+    lines = [tar_sha + "  " + os.path.basename(tar_path),
+             zip_sha + "  " + os.path.basename(zip_path)]
     sums_path = os.path.join(out_dir, "SHA256SUMS.txt")
     with open(sums_path, "w", encoding="utf-8") as fh:
         fh.write(chr(10).join(lines) + chr(10))
     return {"prefix": prefix, "files": len(files), "tar": tar_path, "zip": zip_path,
-            "sums": sums_path, "tar_sha": sha256(tar_path), "zip_sha": sha256(zip_path),
+            "sums": sums_path, "tar_sha": tar_sha, "zip_sha": zip_sha,
             "tar_size": os.path.getsize(tar_path), "zip_size": os.path.getsize(zip_path)}
 
 
 def verify_archive(path):
+    """Hardened archive verification (P10): rejects unsafe member names,
+    symlinks/hardlinks/device nodes, duplicates, and unbounded expansion.
+    """
     name = os.path.basename(path)
     prefix = "forge-v" + version()
+    MAX_MEMBERS = 10000
+    MAX_TOTAL_BYTES = 512 * 1024 * 1024  # 512 MiB uncompressed cap
+    bad = []
+    count = 0
+    total_bytes = 0
+    seen = set()
     if name.endswith(".tar.gz"):
         with tarfile.open(path) as tar:
-            members = tar.getmembers()
-        bad = [m.name for m in members if not safe_member(m.name, prefix) or m.issym() or m.islnk() or m.isdev()]
-        count = len(members)
+            for m in tar.getmembers():
+                count += 1
+                if count > MAX_MEMBERS:
+                    bad.append("too_many_members")
+                    break
+                if not safe_member(m.name, prefix) or m.issym() or m.islnk() or m.isdev():
+                    bad.append(m.name)
+                if m.name.rstrip("/") in seen:
+                    bad.append("duplicate:" + m.name)
+                seen.add(m.name.rstrip("/"))
+                if m.size > 0:
+                    total_bytes += m.size
     elif name.endswith(".zip"):
         with zipfile.ZipFile(path) as zf:
-            names = zf.namelist()
-        bad = [n for n in names if not safe_member(n, prefix)]
-        count = len(names)
+            for zi in zf.infolist():
+                count += 1
+                if count > MAX_MEMBERS:
+                    bad.append("too_many_members")
+                    break
+                n = zi.filename
+                if not safe_member(n, prefix):
+                    bad.append(n)
+                if n.rstrip("/") in seen:
+                    bad.append("duplicate:" + n)
+                seen.add(n.rstrip("/"))
+                total_bytes += zi.file_size
     else:
         return 2, "unsupported archive type: " + name
+    if total_bytes > MAX_TOTAL_BYTES:
+        bad.append("unbounded_expansion")
     if bad:
-        return 1, "unsafe member(s): " + ", ".join(bad[:5])
-    return 0, str(count) + " safe members"
+        return 1, "unsafe member(s): " + ", ".join(bad[:8])
+    return 0, str(count) + " safe members, " + str(total_bytes) + " bytes"
 
 
 def main(argv):

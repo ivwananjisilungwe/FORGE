@@ -1,0 +1,245 @@
+#!/usr/bin/env python3
+"""forge-policy - explicit managed-execution security profiles (P10).
+
+Defines and validates the supported execution profiles and projects them
+onto forge-runtime plans. Enforcement lives at dispatch: the runtime and
+forge-bench refuse plans whose profile is unsupported/weaker than the
+requested one (no silent downgrade). This tool is stdlib-only, read-only
+for validate/status, and never a second scheduler or permission system.
+
+Profiles:
+  offline-readonly : no execution of untrusted code; read-only operations;
+                     no model dispatch (used by readiness/inventory/docs).
+  trusted-local    : normal everyday coding on the operator's own project;
+                     explicitly NOT isolated; native OpenCode permissions
+                     and operator policy are the boundary. No network
+                     restrictions, no sandbox claims.
+  restricted       : managed execution inside a verified OS boundary
+                     (bwrap user namespace or systemd-run --user scope with
+                     --property restrictions), fail-closed when the
+                     boundary is unavailable. Never silently downgraded.
+
+Exit codes: 0 ok, 2 usage, 3 invalid profile, 4 unsupported profile.
+"""
+import json
+import os
+import shutil
+import subprocess
+import sys
+
+SCHEMA_VERSION = 1
+PROFILE_NAMES = ("offline-readonly", "trusted-local", "restricted")
+
+# Strict schema: unknown keys/values are rejected, never silently ignored.
+PROFILE_SCHEMA = {
+    "name": {"type": str, "required": True, "choices": PROFILE_NAMES},
+    "schema_version": {"type": int, "required": True, "value": SCHEMA_VERSION},
+    "description": {"type": str, "required": False},
+    "policy": {"type": dict, "required": True},
+    "boundary": {"type": str, "required": True,
+                 "choices": ("none", "bwrap", "systemd-run", "user-namespace")},
+    "requires": {"type": dict, "required": False},
+}
+POLICY_KEYS = {
+    "approval_mode": ("deny", "tty"),
+    "shell_execution": (False, True),
+    "network": ("blocked", "provider-only", "unrestricted"),
+    "workspace_writable": (False, True),
+    "model_dispatch": (False, True),
+    "untrusted_code_execution": (False, True),
+    "read_only": (False, True),
+}
+
+
+class PolicyError(Exception):
+    def __init__(self, message, code=2):
+        super().__init__(message)
+        self.code = code
+
+
+def _fail(message, code=2):
+    raise PolicyError(message, code)
+
+
+def validate_profile(data, where="profile"):
+    if not isinstance(data, dict):
+        _fail(where + ": profile must be an object", 3)
+    unknown = set(data) - set(PROFILE_SCHEMA)
+    if unknown:
+        _fail(where + ": unknown keys " + ", ".join(sorted(unknown)), 3)
+    for key, spec in PROFILE_SCHEMA.items():
+        if spec.get("required") and key not in data:
+            _fail(where + ": missing required key " + key, 3)
+        if key not in data:
+            continue
+        val = data[key]
+        if not isinstance(val, spec["type"]):
+            _fail(where + ": " + key + " wrong type", 3)
+        if "value" in spec and val != spec["value"]:
+            _fail(where + ": " + key + " must be " + str(spec["value"]), 3)
+        if "choices" in spec and val not in spec["choices"]:
+            _fail(where + ": " + key + " must be one of " + ", ".join(spec["choices"]), 3)
+    pol = data["policy"]
+    if not isinstance(pol, dict):
+        _fail(where + ": policy must be an object", 3)
+    for key, choices in POLICY_KEYS.items():
+        if key not in pol:
+            _fail(where + ": policy missing " + key, 3)
+        if pol[key] not in choices:
+            _fail(where + ": policy." + key + " invalid value", 3)
+    # Cross-field consistency: a restricted profile MUST declare an OS
+    # boundary and forbid weaker settings; trusted-local MUST NOT claim a
+    # boundary; offline-readonly MUST forbid dispatch and execution.
+    name = data["name"]
+    if name == "restricted":
+        if data["boundary"] == "none":
+            _fail(where + ": restricted profile requires an OS boundary", 3)
+        if pol["network"] == "unrestricted":
+            _fail(where + ": restricted profile cannot allow unrestricted network", 3)
+        if pol["approval_mode"] == "tty":
+            _fail(where + ": restricted profile cannot use tty approval", 3)
+    if name == "trusted-local":
+        if data["boundary"] != "none":
+            _fail(where + ": trusted-local must declare boundary none (not isolated)", 3)
+    if name == "offline-readonly":
+        if pol["model_dispatch"] or pol["untrusted_code_execution"] or pol["shell_execution"]:
+            _fail(where + ": offline-readonly forbids dispatch/execution", 3)
+        if not pol["read_only"]:
+            _fail(where + ": offline-readonly must be read_only", 3)
+    return True
+
+
+def default_profile(name):
+    base = {
+        "name": name, "schema_version": SCHEMA_VERSION,
+        "description": "managed execution profile " + name,
+        "policy": {
+            "approval_mode": "deny", "shell_execution": False, "network": "provider-only",
+            "workspace_writable": True, "model_dispatch": True,
+            "untrusted_code_execution": False, "read_only": False,
+        },
+        "boundary": "none", "requires": {},
+    }
+    if name == "offline-readonly":
+        base["policy"].update({"model_dispatch": False, "untrusted_code_execution": False,
+                               "shell_execution": False, "read_only": True,
+                               "workspace_writable": False})
+    elif name == "restricted":
+        base["policy"].update({"network": "provider-only", "approval_mode": "deny",
+                               "untrusted_code_execution": True})
+        base["boundary"] = "bwrap"
+    return base
+
+
+def _capability_probe():
+    """Non-invasive, harmless detection of available OS boundaries."""
+    caps = {"bwrap": False, "systemd_run_user": False, "user_namespace": False,
+            "bwrap_version": None}
+    bwrap = shutil.which("bwrap")
+    if bwrap:
+        try:
+            r = subprocess.run([bwrap, "--version"], capture_output=True, text=True, timeout=5)
+            caps["bwrap"] = r.returncode == 0
+            caps["bwrap_version"] = (r.stdout or r.stderr or "").strip().splitlines()[0][:80] or None
+        except Exception:
+            caps["bwrap"] = False
+    if shutil.which("systemd-run"):
+        try:
+            r = subprocess.run(["systemd-run", "--user", "--scope", "true"],
+                               capture_output=True, text=True, timeout=10)
+            caps["systemd_run_user"] = r.returncode == 0
+        except Exception:
+            caps["systemd_run_user"] = False
+    try:
+        with open("/proc/sys/kernel/unprivileged_userns_clone", encoding="utf-8") as fh:
+            caps["user_namespace"] = fh.read().strip() == "1"
+    except Exception:
+        caps["user_namespace"] = None
+    return caps
+
+
+def status_command(argv):
+    json_out = "--json" in argv
+    caps = _capability_probe()
+    payload = {"tool": "forge-policy", "schema_version": SCHEMA_VERSION,
+               "profiles": list(PROFILE_NAMES),
+               "capabilities": caps,
+               "supported": {p: _profile_supported(p, caps) for p in PROFILE_NAMES}}
+    if json_out:
+        print(json.dumps(payload, indent=2, sort_keys=True))
+    else:
+        print("forge-policy status")
+        for p in PROFILE_NAMES:
+            print("  %-16s %s" % (p, "supported" if payload["supported"][p] else "unsupported"))
+        for k, v in caps.items():
+            print("  capability %s: %s" % (k, v))
+    return 0
+
+
+def _profile_supported(name, caps):
+    if name == "offline-readonly":
+        return True
+    if name == "trusted-local":
+        return True
+    if name == "restricted":
+        return bool(caps.get("bwrap") or caps.get("systemd_run_user") or caps.get("user_namespace"))
+    return False
+
+
+def check_command(argv):
+    """check --profile FILE: validate + confirm supported; exit 4 if not."""
+    args = [a for a in argv if not a.startswith("--json")]
+    if len(args) != 3 or args[1] != "--profile":
+        _fail("usage: forge-policy check --profile FILE [--json]", 2)
+    path = args[2]
+    try:
+        with open(path, encoding="utf-8") as fh:
+            data = json.load(fh)
+    except Exception as e:
+        _fail("cannot read profile: " + type(e).__name__, 3)
+    validate_profile(data)
+    caps = _capability_probe()
+    if not _profile_supported(data["name"], caps):
+        _fail("profile " + data["name"] + " unsupported by available OS facilities (fail closed)", 4)
+    if "--json" in argv:
+        print(json.dumps({"ok": True, "profile": data["name"], "schema_version": SCHEMA_VERSION}))
+    else:
+        print("forge-policy: profile " + data["name"] + " OK (schema v" + str(SCHEMA_VERSION) + ")")
+    return 0
+
+
+def main(argv):
+    if not argv or argv[0] in ("--help", "-h", "help"):
+        print("""forge-policy - managed execution security profiles
+
+Usage:
+  forge-policy status [--json]          detect OS boundary facilities (read-only)
+  forge-policy check --profile FILE     validate + confirm profile supported (fail closed)
+  forge-policy validate --profile FILE  validate schema only (exit 3 on invalid)
+""")
+        return 0
+    cmd = argv[0]
+    try:
+        if cmd == "status":
+            return status_command(argv)
+        if cmd == "check":
+            return check_command(argv)
+        if cmd == "validate":
+            args = [a for a in argv if not a.startswith("--json")]
+            if len(args) != 3 or args[1] != "--profile":
+                _fail("usage: forge-policy validate --profile FILE", 2)
+            with open(args[2], encoding="utf-8") as fh:
+                validate_profile(json.load(fh))
+            print("forge-policy: profile valid")
+            return 0
+        _fail("unknown command: " + cmd, 2)
+    except PolicyError as e:
+        print("forge-policy: " + str(e), file=sys.stderr)
+        return e.code
+    except Exception as e:
+        print("forge-policy: cannot read profile: " + type(e).__name__, file=sys.stderr)
+        return 3
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

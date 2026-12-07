@@ -35,3 +35,42 @@ Only the latest alpha release receives fixes during the alpha period.
   operating system and the user remain the final authority.
 - Never run FORGE with elevated privileges or on machines containing data
   you would not want an agent to read.
+## Managed execution profiles (P10)
+
+- offline-readonly: no model dispatch, no untrusted-code execution,
+  read-only operations only.
+- trusted-local: everyday coding on your own project. Explicitly NOT
+  isolated: native OpenCode permissions and your operator policy are the
+  boundary. Do not use it for untrusted code you would not run yourself.
+- restricted: managed execution inside a verified OS boundary
+  (bubblewrap or systemd-run --user scope). Fail-closed: if the boundary
+  is unavailable the profile is refused; it is never silently downgraded.
+
+Profiles are strict-schema validated (tools/forge-policy) and enforced at
+dispatch by forge-runtime/forge-bench (unsupported profiles are typed
+blocked before any spawn; approval_mode defaults to deny).
+
+## P10 hardening (summary)
+
+- ACP frames: bounded buffer/frame, malformed/oversized frames fail
+  closed, authenticate errors typed, stderr not inherited, process-group
+  cleanup (no orphaned children).
+- Installer: digest-verified manifest (tamper -> refuse before writes),
+  hardlink/symlink escape refusals, byte-exact rollback.
+- Packaging/CI: archive member verification (no absolute/traversal/
+  duplicate/symlink/device/oversize members), COMPONENTS.json
+  (stdlib-only, zero third-party runtime deps), deterministic local
+  secret scan in CI (hard findings gate), least-privilege workflow
+  permissions (contents: read).
+- Diagnostics: opt-in bounded bundle; secrets, home paths, control
+  characters and bidi overrides redacted across exported surfaces.
+
+## Residual risks and honest limits
+
+- Same-UID processes are not a sandbox; hashes prove consistency, not
+  authentication; native pattern permissions are not a sandbox.
+- TTY approval requires a genuine operator at the coordinator terminal;
+  it is not cryptographic authentication.
+- FORGE does not promise prompt-injection immunity or complete local
+  adversarial isolation. Live security evidence remains quota-gated;
+  offline fixture evidence is never presented as live proof.

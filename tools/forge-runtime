@@ -56,7 +56,7 @@ FAIL_CATEGORIES = {"transient_429", "provider_unavailable", "auth", "permission_
                    "validation", "test_failure", "timeout", "worker_crash",
                    "unsupported", "uncertain_side_effect", "unknown"}
 RETRYABLE = {"transient_429", "provider_unavailable"}
-TOP_KEYS = {"schema_version", "workflow_id", "title", "limits", "tasks"}
+TOP_KEYS = {"schema_version", "workflow_id", "title", "limits", "tasks", "security_profile"}
 LIMIT_KEYS = {"max_parallel", "deadline_s", "spend_cap_usd", "fail_fast",
               "approval_timeout_s", "approval_mode", "intelligence", "load_soft_mult", "load_hard_mult",
               "mem_min_pct", "disk_min_gb"}
@@ -207,6 +207,21 @@ def validate_plan(raw, raw_bytes_len=None):
         raise PlanError("limits.mem_min_pct invalid")
     if not _is_num(norm_limits["disk_min_gb"]) or not (0 <= float(norm_limits["disk_min_gb"]) <= 1000):
         raise PlanError("limits.disk_min_gb invalid")
+    sec = raw.get("security_profile")
+    if sec is not None:
+        if not isinstance(sec, dict):
+            raise PlanError("plan.security_profile must be an object")
+        try:
+            import importlib.machinery as _mach
+            _pol = os.path.join(os.path.dirname(os.path.abspath(__file__)), "forge-policy")
+            _pmod = _mach.SourceFileLoader("forge_policy_t", _pol).load_module()
+            _pmod.validate_profile(sec, "plan.security_profile")
+            if not _pmod._profile_supported(sec["name"], _pmod._capability_probe()):
+                raise PlanError("plan.security_profile unsupported by available OS facilities (fail closed, no downgrade)")
+        except PlanError:
+            raise
+        except Exception as e:
+            raise PlanError("plan.security_profile invalid: " + type(e).__name__ + ": " + str(e))
     tasks = raw.get("tasks")
     if not isinstance(tasks, list) or not (1 <= len(tasks) <= MAX_TASKS):
         raise PlanError("tasks must be a list of 1..200 items")
@@ -1430,8 +1445,8 @@ class AcpAdapter:
         proc = None
         try:
             proc = subprocess.Popen([self.cli, "acp"], stdin=subprocess.PIPE,
-                                    stdout=subprocess.PIPE, cwd=ctx.workspace,
-                                    env=env, text=True, bufsize=1,
+                                    stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                                    cwd=ctx.workspace, env=env, text=True, bufsize=1,
                                     start_new_session=True)
         except Exception as e:
             return AdapterResult("failed", "provider_unavailable", "acp spawn failed: " + type(e).__name__)
@@ -1442,12 +1457,16 @@ class AcpAdapter:
                 proc.stdin.write(json.dumps(obj) + "\n")
                 proc.stdin.flush()
             _rd_state = {"buf": b"", "eof": False}
+            MAX_ACP_FRAME = 1 << 24   # 16 MiB hard cap per message frame
+            MAX_ACP_BUFFER = 1 << 25  # 32 MiB cap on the read buffer
             def read_msg(timeout):
                 # Raw-fd buffered reader: mixing select() with the buffered
                 # TextIOWrapper.readline() can strand complete lines in the
                 # Python-level buffer while select waits on an empty fd
                 # (fast peers lose results until deadline). Buffer bytes
                 # ourselves and split lines from the buffer first.
+                # P10 hardening: bounded buffer/frame, reject oversize and
+                # malformed frames, decode with replacement.
                 deadline = time.monotonic() + max(0.0, timeout)
                 while True:
                     nl = _rd_state["buf"].find(b"\n")
@@ -1455,10 +1474,26 @@ class AcpAdapter:
                         raw = _rd_state["buf"][:nl]
                         _rd_state["buf"] = _rd_state["buf"][nl + 1:]
                         if raw.strip():
-                            return json.loads(raw.decode("utf-8", "replace"))
+                            if len(raw) > MAX_ACP_FRAME:
+                                return ("error", "oversize_frame")
+                            try:
+                                return json.loads(raw.decode("utf-8", "replace"))
+                            except ValueError:
+                                return ("error", "invalid_json")
                         continue
                     if _rd_state["eof"]:
+                        if _rd_state["buf"].strip():
+                            raw = _rd_state["buf"]
+                            _rd_state["buf"] = b""
+                            if len(raw) > MAX_ACP_FRAME:
+                                return ("error", "oversize_frame")
+                            try:
+                                return json.loads(raw.decode("utf-8", "replace"))
+                            except ValueError:
+                                return ("error", "invalid_json")
                         return "EOF"
+                    if len(_rd_state["buf"]) > MAX_ACP_BUFFER:
+                        return ("error", "oversize_buffer")
                     remaining = deadline - time.monotonic()
                     if remaining <= 0:
                         return None
@@ -1468,17 +1503,17 @@ class AcpAdapter:
                     chunk = os.read(proc.stdout.fileno(), 65536)
                     if not chunk:
                         _rd_state["eof"] = True
-                        if _rd_state["buf"].strip():
-                            raw = _rd_state["buf"]
-                            _rd_state["buf"] = b""
-                            return json.loads(raw.decode("utf-8", "replace"))
-                        return "EOF"
+                        continue
                     _rd_state["buf"] += chunk
             def pump(want_id, deadline):
                 while time.monotonic() < deadline:
                     if ctx.cancel_event.is_set() or time.monotonic() > ctx.deadline:
                         return ("cancelled", None)
                     m = read_msg(0.5)
+                    if isinstance(m, tuple) and m and m[0] == "error":
+                        # malformed/oversized frame: fail closed
+                        return ("error", {"error": {"code": -32700,
+                                                    "message": "acp frame " + str(m[1])}})
                     if m is None:
                         continue
                     if m == "EOF":
@@ -1500,7 +1535,14 @@ class AcpAdapter:
                 return AdapterResult("failed", "provider_unavailable", "acp initialize: " + st)
             send({"jsonrpc": "2.0", "id": 2, "method": "authenticate",
                   "params": {"methodId": "opencode-login"}})
-            pump(2, time.monotonic() + 30)
+            st, r2 = pump(2, time.monotonic() + 30)
+            if st == "error":
+                cat, _retry = _acp_error_category(r2)
+                return AdapterResult("failed", cat or "auth",
+                                     "acp authenticate rejected: " + str((r2 or {}).get("error", {}).get("message", ""))[:200],
+                                     usage=usage)
+            if st != "ok":
+                return AdapterResult("failed", "auth", "acp authenticate: " + st, usage=usage)
             send({"jsonrpc": "2.0", "id": 3, "method": "session/new",
                   "params": {"cwd": ctx.workspace, "mcpServers": []}})
             st, r3 = pump(3, time.monotonic() + 120)
@@ -1554,15 +1596,23 @@ class AcpAdapter:
             if proc is not None:
                 try:
                     if proc.poll() is None:
-                        proc.terminate()
+                        # terminate the whole process group we created
+                        # (start_new_session=True), not just the leader
+                        try:
+                            os.killpg(os.getpgid(proc.pid), signal.SIGTERM)
+                        except Exception:
+                            proc.terminate()
                         try:
                             proc.wait(timeout=5)
                         except Exception:
-                            proc.kill()
+                            try:
+                                os.killpg(os.getpgid(proc.pid), signal.SIGKILL)
+                            except Exception:
+                                proc.kill()
                             proc.wait(timeout=5)
                 except Exception:
                     pass
-                for stream in (proc.stdin, proc.stdout):
+                for stream in (proc.stdin, proc.stdout, proc.stderr):
                     try:
                         if stream:
                             stream.close()
@@ -1605,14 +1655,24 @@ class AcpAdapter:
         wf_dir = store.dir
         pending_dir = os.path.join(wf_dir, "pending")
         os.makedirs(pending_dir, exist_ok=True)
+        try:
+            os.chmod(pending_dir, 0o700)
+        except OSError:
+            pass
         tc = params.get("toolCall") or {}
+        # raw input is operator-visible only; truncate and strip control
+        # characters so hostile model text cannot corrupt the display or
+        # smuggle secrets/control sequences into the pending record.
+        raw_text = _bounded(json.dumps(tc.get("rawInput") or {}), 1000)
+        raw_text = "".join(ch for ch in raw_text if ch in ("\n", "\t") or ord(ch) >= 32)
         info = {"task_id": ctx.task["id"], "attempt": ctx.attempt_n,
                 "ts": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
                 "tool": tc.get("name"), "title": tc.get("title"),
-                "raw_input": _bounded(json.dumps(tc.get("rawInput") or {}), 1000),
+                "raw_input": raw_text,
                 "options": params.get("options")}
-        with open(os.path.join(pending_dir, ctx.task["id"] + "-" + str(ctx.attempt_n) + ".json"),
-                  "w", encoding="utf-8") as fh:
+        pending_path = os.path.join(pending_dir, ctx.task["id"] + "-" + str(ctx.attempt_n) + ".json")
+        fd = os.open(pending_path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
             json.dump(info, fh)
         if ctx.on_awaiting:
             ctx.on_awaiting("awaiting", info)
