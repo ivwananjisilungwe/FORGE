@@ -303,6 +303,13 @@ def do_uninstall(opts):
                 except OSError:
                     break
                 d = os.path.dirname(d)
+        # remove the owned state dir only when it is empty; never delete
+        # user content that may live alongside it
+        state_dir = os.path.join(opts["dest"], STATE_DIR)
+        try:
+            os.rmdir(state_dir)
+        except OSError:
+            pass
     payload = {"command": "uninstall", "dest": opts["dest"], "dry_run": opts["dry_run"], "removed": removed, "kept": kept}
     emit(opts, payload, "uninstalled " + str(len(removed)) + " files; kept " + str(len(kept)) + " (modified/missing)")
     return 0
