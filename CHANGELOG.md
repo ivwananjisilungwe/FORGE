@@ -2,6 +2,28 @@
 
 All notable changes to FORGE. Format: Keep a Changelog; Versioning: SemVer.
 
+## [0.2.0-alpha.1] - 2026-12-07
+
+FORGE runtime: bounded workflow coordinator (plan validation, strategy
+selection, DAG scheduler, fixture + live ACP adapters, enforced
+concurrency/budget/timeout policy, durable checkpoints, retries,
+cancellation, structured observability). See docs/runtime.md.
+
+### Added
+- tools/forge-runtime: typed plan schema, direct/sequential/concurrent
+  strategy policy with decision traces, dependency scheduler with
+  validated transitions, hard concurrency cap 2, resource-aware
+  admission, zero-spend guard, atomic checkpoints with resume,
+  typed retry/backoff/cooldown, per-attempt timeouts, native
+  permission forwarding (allow-once/reject-once), bounded events.
+- docs/runtime.md, docs/adr-runtime.md, examples/ workflow plans.
+- tests/test_p03.py (S01-S12); live ACP test opt-in via FORGE_LIVE_ACP=1.
+
+### Known limitations
+- Enforcement scope is runtime-managed tasks only; not a sandbox and
+  no interception of arbitrary OpenCode tool calls.
+- Live cancellation is best-effort (ACP cancel + owned process cleanup).
+
 ## [0.1.0-alpha.1] - 2026-12-07
 
 First public alpha of the portable core.

@@ -16,7 +16,7 @@ import shutil
 import subprocess
 import sys
 
-BIN_TOOLS = ["forge-state", "forge-authz", "forge-skills"]
+BIN_TOOLS = ["forge-state", "forge-authz", "forge-skills", "forge-runtime"]
 
 
 def sha256(path):

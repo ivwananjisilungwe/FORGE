@@ -1,0 +1,1 @@
+{"schema_version": 1, "workflow_id": "direct-example", "tasks": [{"id": "fix", "description": "Fix the failing test in tests/", "adapter": "fixture", "action": {"kind": "write_file", "path": "fix.txt", "content": "done"}, "scope": {"read_only": false, "read_paths": ["tests"], "write_paths": ["fix.txt"]}, "acceptance": {"kind": "file_exists", "path": "fix.txt"}}]}
