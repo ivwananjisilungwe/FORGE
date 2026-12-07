@@ -25,6 +25,7 @@ unstable/dev), UNSUPPORTED (shown not to work for the stated purpose).
 
 | forge-verify (P06) | VERIFIED (Linux, offline) | Typed plans, operator policy templates, digest-bound evidence; stdlib only |
 | forge-interact (P07) | VERIFIED (Linux, offline) | Read-mostly projection of runtime/intelligence/verify state; no approval channel; stdlib only |
+| forge-bench (P08) | VERIFIED (Linux, offline) | Manifest-driven fixture benchmark B01-B12, evidence-separated metrics; live comparison BLOCKED on quota; stdlib only |
 | forge-context (P04) | VERIFIED (Linux) | Offline lexical index/packs; stdlib only; no provider calls |
 
 Detection: tools/forge-doctor implements this matrix at runtime

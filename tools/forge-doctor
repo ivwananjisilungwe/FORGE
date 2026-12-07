@@ -130,6 +130,7 @@ def detect():
         "intelligence": _sibling_tool("forge-intelligence"),
         "verify": _sibling_tool("forge-verify"),
         "interact": _sibling_tool("forge-interact"),
+        "bench": _sibling_tool("forge-bench"),
         "runtime": runtime,
         "binaries": binaries,
         "bundled_servers": bundled,
@@ -160,6 +161,8 @@ def main(argv):
         print("forge-runtime: present=" + str(rt.get("present")) + " version=" + str(rt.get("version")) + " schema=" + str(rt.get("schema_version")))
         it2 = report.get("interact") or {}
         print("forge-interact: present=" + str(it2.get("present")) + " version=" + str(it2.get("version")) + " schema=" + str(it2.get("schema_version")))
+        bt = report.get("bench") or {}
+        print("forge-bench: present=" + str(bt.get("present")) + " version=" + str(bt.get("version")) + " schema=" + str(bt.get("schema_version")))
         for name, info in report["binaries"].items():
             print("binary " + name + ": " + str(info["version"]) + " (" + str(info["path"]) + ")")
         for b in report["bundled_servers"]:

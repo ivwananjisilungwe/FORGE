@@ -20,3 +20,14 @@ wall_clock_s, time_to_first_implementation_s, model_requests, tool_calls,
 prompt_bytes, tokens {input, output, reasoning}, reported_cost_usd,
 delegation_overhead (description or null), rate_limit_incidents,
 acceptance {passed, total}, regression_tests_passed, human_interventions.
+
+P08 extension (protocol v1): manifest.json freezes B01-B12 (B06 refactor,
+B07 validation, B08 context-heavy with 120 distractors, B09 security,
+B10 interruption idempotency, B11 false-DONE/integrity, B12 integrated
+slice), each with fixture/solution/defective overlays and oracle
+checks.py. New engine: forge-bench validate/list/plan/run/status/
+resume/report/compare/export/audit/prune (fixture mode default, zero
+dispatch; live adapter BLOCKED/NOT RUN until authorised and eligible).
+Legacy --mode deterministic|model over B01-B05 is unchanged. See
+docs/benchmark.md and docs/adr-benchmark.md. Fixture timings measure
+the harness only, never agent performance.

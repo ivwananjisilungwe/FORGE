@@ -1441,14 +1441,39 @@ class AcpAdapter:
             def send(obj):
                 proc.stdin.write(json.dumps(obj) + "\n")
                 proc.stdin.flush()
+            _rd_state = {"buf": b"", "eof": False}
             def read_msg(timeout):
-                r, _, _ = _select.select([proc.stdout], [], [], timeout)
-                if not r:
-                    return None
-                line = proc.stdout.readline()
-                if not line:
-                    return "EOF"
-                return json.loads(line)
+                # Raw-fd buffered reader: mixing select() with the buffered
+                # TextIOWrapper.readline() can strand complete lines in the
+                # Python-level buffer while select waits on an empty fd
+                # (fast peers lose results until deadline). Buffer bytes
+                # ourselves and split lines from the buffer first.
+                deadline = time.monotonic() + max(0.0, timeout)
+                while True:
+                    nl = _rd_state["buf"].find(b"\n")
+                    if nl >= 0:
+                        raw = _rd_state["buf"][:nl]
+                        _rd_state["buf"] = _rd_state["buf"][nl + 1:]
+                        if raw.strip():
+                            return json.loads(raw.decode("utf-8", "replace"))
+                        continue
+                    if _rd_state["eof"]:
+                        return "EOF"
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0:
+                        return None
+                    r, _, _ = _select.select([proc.stdout.fileno()], [], [], remaining)
+                    if not r:
+                        return None
+                    chunk = os.read(proc.stdout.fileno(), 65536)
+                    if not chunk:
+                        _rd_state["eof"] = True
+                        if _rd_state["buf"].strip():
+                            raw = _rd_state["buf"]
+                            _rd_state["buf"] = b""
+                            return json.loads(raw.decode("utf-8", "replace"))
+                        return "EOF"
+                    _rd_state["buf"] += chunk
             def pump(want_id, deadline):
                 while time.monotonic() < deadline:
                     if ctx.cancel_event.is_set() or time.monotonic() > ctx.deadline:
