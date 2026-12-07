@@ -2,6 +2,21 @@
 
 All notable changes to FORGE. Format: Keep a Changelog; Versioning: SemVer.
 
+## [0.2.1-alpha.1] - 2026-12-07
+
+Security correction (P03-S01). Approval-required runtime-managed actions
+are now denied by default; the optional tty mode requires a digest-bound
+interactive operator confirmation. File/CLI-based approvals from 0.2.0 are
+ignored and the approve/reject subcommands are disabled. See
+docs/runtime.md (Approval integrity) and SECURITY.md.
+
+### Fixed
+- Approval integrity: agents can no longer authorize their own
+  permission-required operations via decision files or scripts.
+- ACP prompt error responses now map to typed failure categories
+  (429 transient with Retry-After, auth, provider unavailable) instead
+  of being treated as success.
+
 ## [0.2.0-alpha.1] - 2026-12-07
 
 FORGE runtime: bounded workflow coordinator (plan validation, strategy

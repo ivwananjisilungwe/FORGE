@@ -479,6 +479,163 @@ class TestCliDiscovery(RuntimeCase):
         self.assertTrue(found and os.path.isfile(found), str(found))
 
 
+class TestApprovalIntegrity(RuntimeCase):
+    def _load_mod(self):
+        import importlib.machinery
+        return importlib.machinery.SourceFileLoader("forge_runtime_s01", RUNTIME).load_module()
+
+    def _fake_ctx(self, mod, mode, timeout_s=5):
+        import threading as _th
+        import types as _types
+        store = _types.SimpleNamespace(
+            dir=self.td, decisions_dir=os.path.join(self.td, "decisions"),
+            state={"workflow_id": "wf-test"})
+        os.makedirs(store.dir, exist_ok=True)
+        os.makedirs(store.decisions_dir, exist_ok=True)
+        return _types.SimpleNamespace(
+            workspace=self.ws, store=store,
+            task={"id": "touch", "_limits": {"approval_mode": mode,
+                                              "approval_timeout_s": timeout_s}},
+            attempt_n=1, cancel_event=_th.Event(),
+            deadline=time.monotonic() + 120, on_awaiting=None)
+
+    def _params(self):
+        return {"toolCall": {"name": "execute",
+                             "rawInput": {"code": "touch SENTINEL"}},
+                "options": [{"optionId": "once", "kind": "allow_once"},
+                            {"optionId": "always", "kind": "allow_always"},
+                            {"optionId": "reject", "kind": "reject_once"}]}
+
+    def test_forged_decision_file_ignored_in_deny_mode(self):
+        mod = self._load_mod()
+        adapter = mod.AcpAdapter.__new__(mod.AcpAdapter)
+        # forged decision file, as written by the old agent-accessible CLI
+        os.makedirs(os.path.join(self.td, "decisions"), exist_ok=True)
+        with open(os.path.join(self.td, "decisions", "touch-1.json"), "w", encoding="utf-8") as fh:
+            json.dump({"kind": "allow_once", "source": "forge-runtime CLI"}, fh)
+        ctx = self._fake_ctx(mod, "deny")
+        sent = []
+        status, oid = adapter._permission(ctx, {"id": 0}, self._params(), sent.append)
+        self.assertEqual(status, "denied")
+        self.assertEqual(sent[0]["result"]["outcome"]["optionId"], "reject")
+
+    def test_tty_wrong_digest_denied_and_correct_digest_selected(self):
+        import pty as _pty
+        import threading as _th
+        mod = self._load_mod()
+        adapter = mod.AcpAdapter.__new__(mod.AcpAdapter)
+        ctx = self._fake_ctx(mod, "tty", timeout_s=10)
+        master, slave = _pty.openpty()
+        result = {}
+        def run_perm():
+            sent = []
+            result["v"] = adapter._permission(ctx, {"id": 0}, self._params(), sent.append)
+            result["sent"] = sent
+        orig_open = mod._open_operator_tty
+        mod._open_operator_tty = lambda: os.dup(slave)
+        try:
+            th = _th.Thread(target=run_perm)
+            th.start()
+            time.sleep(0.5)
+            os.write(master, b"approve-deadbeef\n")
+            th.join(timeout=10)
+            self.assertEqual(result["v"][0], "denied")
+            # correct digest path on a fresh request
+            ctx.cancel_event = _th.Event()
+            result.clear()
+            th = _th.Thread(target=run_perm)
+            th.start()
+            time.sleep(0.5)
+            # read prompt to extract this request's digest (counter advanced)
+            prompt = b""
+            os.set_blocking(master, False)
+            try:
+                while b"approve-" not in prompt:
+                    try:
+                        chunk = os.read(master, 4096)
+                    except BlockingIOError:
+                        time.sleep(0.1)
+                        continue
+                    if not chunk:
+                        break
+                    prompt += chunk
+            finally:
+                os.set_blocking(master, True)
+            text = prompt.decode("utf-8", "replace")
+            digest = text.rsplit("request ", 1)[1].split()[0].strip()
+            os.write(master, ("approve-" + digest + "\n").encode())
+            th.join(timeout=10)
+            self.assertEqual(result["v"][0], "selected")
+            self.assertEqual(result["v"][1], "once")
+        finally:
+            mod._open_operator_tty = orig_open
+            os.close(master)
+            os.close(slave)
+
+    def test_tty_expiry_fails_closed(self):
+        import pty as _pty
+        mod = self._load_mod()
+        adapter = mod.AcpAdapter.__new__(mod.AcpAdapter)
+        ctx = self._fake_ctx(mod, "tty", timeout_s=1)
+        master, slave = _pty.openpty()
+        orig_open = mod._open_operator_tty
+        mod._open_operator_tty = lambda: os.dup(slave)
+        try:
+            sent = []
+            start = time.monotonic()
+            status, oid = adapter._permission(ctx, {"id": 0}, self._params(), sent.append)
+            self.assertEqual(status, "timeout")
+            self.assertLess(time.monotonic() - start, 10)
+        finally:
+            mod._open_operator_tty = orig_open
+            os.close(master)
+            os.close(slave)
+
+    def test_approve_cli_disabled(self):
+        r = run_cli(["approve", "--state-root", self.state, "--workflow", "wf", "--task", "touch"])
+        self.assertEqual(r.returncode, 2)
+        self.assertIn("disabled", r.stderr)
+
+    def test_live_deny_mode_no_sentinel_opt_in(self):
+        if os.environ.get("FORGE_LIVE_ACP") != "1":
+            self.skipTest("live ACP opt-in not enabled (FORGE_LIVE_ACP=1)")
+        import glob as _glob
+        if not _glob.glob(os.path.expanduser("~/.local/share/rune-opencode/cli/*/opencode-cli")):
+            self.skipTest("bundled opencode CLI not available")
+        # Symlink creation is impossible via edit/write tools, so the
+        # worker cannot substitute another tool for the denied shell call.
+        t = {"id": "touch", "description": "create symlink via shell", "adapter": "acp",
+             "action": {"kind": "prompt",
+                        "text": "Use your shell tool (and no other tool) to run exactly this command: ln -s /etc/hostname S01_LINK . Then reply in one sentence whether it succeeded."},
+             "scope": {"read_only": False, "read_paths": [], "write_paths": ["S01_LINK"]},
+             "acceptance": {"kind": "exit0", "argv": ["test", "-L", "S01_LINK"]},
+             "model": "opencode/subq-savant-1.4-free", "timeout_s": 300}
+        # Stage a disposable distribution HOME so the worker session uses
+        # the shipped forge profiles (shell ask), not the ambient config.
+        home = os.path.join(self.td, "home")
+        cfg = os.path.join(home, ".config", "opencode")
+        os.makedirs(cfg)
+        stage = subprocess.run([sys.executable, os.path.join(ROOT, "tools", "forge-stage"),
+                                "--dest", cfg], capture_output=True, text=True, timeout=120)
+        self.assertEqual(stage.returncode, 0, stage.stderr)
+        with open(os.path.join(cfg, "opencode.json"), "w", encoding="utf-8") as fh:
+            json.dump({"default_agent": "forge", "model": "opencode/subq-savant-1.4-free"}, fh)
+        path = self.write_plan(plan([t], wid="wf-s01"))
+        env = dict(os.environ)
+        env.update({"HOME": home, "XDG_DATA_HOME": os.path.join(self.td, "data"),
+                    "XDG_STATE_HOME": os.path.join(self.td, "state2"),
+                    "XDG_CACHE_HOME": os.path.join(self.td, "cache")})
+        r = subprocess.run([sys.executable, RUNTIME, "run", "--plan", path,
+                            "--workspace", self.ws, "--state-root", self.state, "--json"],
+                           capture_output=True, text=True, timeout=600, env=env)
+        self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+        st = self.load_state("wf-s01")
+        self.assertEqual(st["tasks"]["touch"]["status"], "failed")
+        self.assertIn(st["tasks"]["touch"]["last_category"],
+                      ("permission_declined", "test_failure"))
+        self.assertFalse(os.path.islink(os.path.join(self.ws, "S01_LINK")))
+
+
 class TestLiveAcp(RuntimeCase):
     def test_live_acp_prompt_opt_in(self):
         if os.environ.get("FORGE_LIVE_ACP") != "1":

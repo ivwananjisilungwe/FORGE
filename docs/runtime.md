@@ -43,9 +43,23 @@ Validation completes before any side effect; plan dry-run writes nothing.
 - fixture: structured file/sleep/fault actions for deterministic tests.
   Speaks no shell. Marked fixture-only; never used for live claims.
 - acp: drives 'opencode acp' - one session per task, native permission
-  requests forwarded to the operator (approve/reject CLI subcommands,
-  once-only; allow_always is never selected by the runtime), bounded
-  output summaries, observed usage or explicit unknowns.
+  requests handled per limits.approval_mode (see below), bounded output
+  summaries, observed usage or explicit unknowns.
+
+## Approval integrity (P03-S01)
+
+Approval-required actions in runtime-managed tasks are **denied by
+default** (limits.approval_mode: "deny"). The only alternative is
+"tty": the coordinator prompts on its own controlling terminal
+(/dev/tty) with a per-request digest binding workflow/task/attempt/
+operation; the operator must type exactly approve-<digest> or
+reject-<digest> before expiry. There is no file- or CLI-based approval
+channel: decision files written by agents or scripts are ignored, and
+the approve/reject subcommands are disabled. Workers are spawned
+without a controlling terminal, so they cannot answer their own
+requests. allow_always is never selected. Tasks denied at the permission
+step fail as permission_declined and are never retried. Plans that omit
+approval_mode get the deny default (safe migration from 0.2.0).
 
 ## State, recovery, retries
 

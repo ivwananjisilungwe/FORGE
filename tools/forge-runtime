@@ -18,6 +18,7 @@ import os
 import posixpath
 import random
 import re
+import select
 import shutil
 import signal
 import subprocess
@@ -57,7 +58,7 @@ FAIL_CATEGORIES = {"transient_429", "provider_unavailable", "auth", "permission_
 RETRYABLE = {"transient_429", "provider_unavailable"}
 TOP_KEYS = {"schema_version", "workflow_id", "title", "limits", "tasks"}
 LIMIT_KEYS = {"max_parallel", "deadline_s", "spend_cap_usd", "fail_fast",
-              "approval_timeout_s", "load_soft_mult", "load_hard_mult",
+              "approval_timeout_s", "approval_mode", "load_soft_mult", "load_hard_mult",
               "mem_min_pct", "disk_min_gb"}
 TASK_KEYS = {"id", "description", "depends_on", "adapter", "action", "scope",
              "acceptance", "timeout_s", "max_attempts", "idempotent", "model"}
@@ -174,7 +175,7 @@ def validate_plan(raw, raw_bytes_len=None):
         raise PlanError("limits must be an object")
     _check_keys(limits, LIMIT_KEYS, "limits")
     norm_limits = {"max_parallel": 2, "deadline_s": 3600, "spend_cap_usd": 0,
-                   "fail_fast": False, "approval_timeout_s": 300,
+                   "fail_fast": False, "approval_timeout_s": 300, "approval_mode": "deny",
                    "load_soft_mult": 1.0, "load_hard_mult": 2.0,
                    "mem_min_pct": 10, "disk_min_gb": 1}
     norm_limits.update(limits)
@@ -188,6 +189,8 @@ def validate_plan(raw, raw_bytes_len=None):
         raise PlanError("limits.fail_fast must be boolean")
     if not _is_num(norm_limits["approval_timeout_s"]) or not (1 <= float(norm_limits["approval_timeout_s"]) <= 3600):
         raise PlanError("limits.approval_timeout_s invalid")
+    if norm_limits["approval_mode"] not in ("deny", "tty"):
+        raise PlanError("limits.approval_mode must be 'deny' (default, fail-closed) or 'tty'")
     for k in ("load_soft_mult", "load_hard_mult"):
         if not _is_num(norm_limits[k]) or not (0 < float(norm_limits[k]) <= 64):
             raise PlanError("limits." + k + " invalid")
@@ -1119,6 +1122,30 @@ class Runtime:
 
 # ---------------- live ACP adapter ----------------
 
+def _acp_error_category(msg):
+    err = (msg or {}).get("error") or {}
+    data = err.get("data") or {}
+    status = data.get("status")
+    message = str(err.get("message") or "")
+    retry_ms = data.get("retryAfterMs")
+    retry_after = (float(retry_ms) / 1000.0) if isinstance(retry_ms, (int, float)) else None
+    if status == 429 or "free-limit" in str(data.get("errorName") or "") or "429" in message:
+        return ("transient_429", retry_after)
+    if status in (401, 403) or "auth" in message.lower():
+        return ("auth", None)
+    return ("provider_unavailable", retry_after)
+
+
+def _approval_digest(workflow_id, task_id, attempt, counter, tool, raw_input):
+    material = "|".join([str(workflow_id), str(task_id), str(attempt), str(counter),
+                        str(tool), str(raw_input)])
+    return hashlib.sha256(material.encode("utf-8")).hexdigest()[:8]
+
+
+def _open_operator_tty():
+    return os.open("/dev/tty", os.O_RDWR)
+
+
 def _find_opencode_cli():
     import glob as _glob
     path = os.environ.get("FORGE_OPENCODE_CLI")
@@ -1188,9 +1215,13 @@ class AcpAdapter:
                     if m == "EOF":
                         return ("eof", None)
                     if "method" in m:
-                        self._handle(ctx, m, text_tail, usage, send)
+                        hstatus = self._handle(ctx, m, text_tail, usage, send)
+                        if hstatus in ("denied", "timeout"):
+                            return ("perm_" + hstatus, None)
                         continue
                     if m.get("id") == want_id and ("result" in m or "error" in m):
+                        if "error" in m:
+                            return ("error", m)
                         return ("ok", m)
                 return ("timeout", None)
             send({"jsonrpc": "2.0", "id": 1, "method": "initialize",
@@ -1218,6 +1249,19 @@ class AcpAdapter:
                   "params": {"sessionId": sid,
                              "prompt": [{"type": "text", "text": ctx.task["action"]["text"]}]}})
             st, r4 = pump(4, ctx.deadline)
+            if st == "error":
+                cat, retry_after = _acp_error_category(r4)
+                return AdapterResult("failed", cat,
+                                     "acp prompt error: " + str((r4.get("error") or {}).get("message", ""))[:200],
+                                     usage=usage, retry_after_s=retry_after)
+            if st == "perm_denied":
+                return AdapterResult("failed", "permission_declined",
+                                     "approval required and denied (approval_mode=" +
+                                     str((ctx.task.get("_limits") or {}).get("approval_mode", "deny")) + ")",
+                                     usage=usage)
+            if st == "perm_timeout":
+                return AdapterResult("failed", "permission_timeout",
+                                     "approval request expired without operator decision", usage=usage)
             if st == "cancelled":
                 try:
                     send({"jsonrpc": "2.0", "method": "session/cancel",
@@ -1260,8 +1304,8 @@ class AcpAdapter:
         method = m.get("method", "")
         params = m.get("params") or {}
         if "id" in m and "permission" in method:
-            self._permission(ctx, m, params, send)
-            return
+            status, _oid = self._permission(ctx, m, params, send)
+            return status
         if "id" in m:
             try:
                 send({"jsonrpc": "2.0", "id": m["id"],
@@ -1284,6 +1328,10 @@ class AcpAdapter:
                 usage["cost_usd"] = float(cost["amount"])
 
     def _permission(self, ctx, m, params, send):
+        # P03-S01: no filesystem decision channel. Mode deny (default,
+        # fail-closed) or tty (operator types a digest-bound confirmation
+        # on the coordinator's controlling terminal). Returns
+        # (status, option_id): selected | denied | timeout.
         store = ctx.store
         wf_dir = store.dir
         pending_dir = os.path.join(wf_dir, "pending")
@@ -1300,39 +1348,84 @@ class AcpAdapter:
         if ctx.on_awaiting:
             ctx.on_awaiting("awaiting", info)
         limits = ctx.task.get("_limits") or {}
+        mode = limits.get("approval_mode", "deny")
         wait_s = float(limits.get("approval_timeout_s", 300))
-        decision_path = os.path.join(store.decisions_dir,
-                                     ctx.task["id"] + "-" + str(ctx.attempt_n) + ".json")
-        deadline = min(ctx.deadline, time.monotonic() + wait_s)
-        choice = None
-        while time.monotonic() < deadline:
-            if ctx.cancel_event.is_set():
-                break
-            if os.path.isfile(decision_path):
-                try:
-                    with open(decision_path, encoding="utf-8") as fh:
-                        choice = json.load(fh)
-                except Exception:
-                    choice = None
-                break
-            time.sleep(0.5)
-        option_id = None
-        if choice:
-            want = choice.get("kind")
-            for o in (params.get("options") or []):
-                if o.get("kind") == want:
-                    option_id = o.get("optionId")
-                    break
+        self._req_counter = getattr(self, "_req_counter", 0) + 1
+        wf_id = (store.state or {}).get("workflow_id", "?")
+        digest = _approval_digest(wf_id, ctx.task["id"], ctx.attempt_n,
+                                  self._req_counter, str(tc.get("name") or ""), info["raw_input"])
+        info["approval_digest"] = digest
+        info["approval_mode"] = mode
+        if mode == "tty":
+            status = self._tty_decision(ctx, info, digest, wait_s)
+        else:
+            status = "denied"
         if ctx.on_awaiting:
             ctx.on_awaiting("resumed", info)
-        if option_id:
+        options = params.get("options") or []
+        def pick(kind):
+            for o in options:
+                if o.get("kind") == kind:
+                    return o.get("optionId")
+            return None
+        if status == "selected":
+            oid = pick("allow_once")
+            if oid:
+                send({"jsonrpc": "2.0", "id": m["id"],
+                      "result": {"outcome": {"outcome": "selected", "optionId": oid}}})
+                return ("selected", oid)
+            status = "denied"
+        if status == "timeout":
             send({"jsonrpc": "2.0", "id": m["id"],
-                  "result": {"outcome": {"outcome": "selected", "optionId": option_id}}})
+                  "result": {"outcome": {"outcome": "cancelled"}}})
+            return ("timeout", None)
+        oid = pick("reject_once")
+        if oid:
+            send({"jsonrpc": "2.0", "id": m["id"],
+                  "result": {"outcome": {"outcome": "selected", "optionId": oid}}})
         else:
             send({"jsonrpc": "2.0", "id": m["id"],
                   "result": {"outcome": {"outcome": "cancelled"}}})
-            raise _ApprovalAbort("permission not granted or timed out")
+        return ("denied", oid)
 
+    def _tty_decision(self, ctx, info, digest, wait_s):
+        try:
+            fd = _open_operator_tty()
+        except OSError:
+            return "denied"
+        try:
+            prompt = ("\nFORGE approval request " + digest + "\n"
+                      " task=" + str(info.get("task_id")) + " attempt=" + str(info.get("attempt")) +
+                      " tool=" + str(info.get("tool")) + "\n"
+                      " input: " + str(info.get("raw_input"))[:400] + "\n"
+                      "Type exactly approve-" + digest + " or reject-" + digest +
+                      " (expires in " + str(int(wait_s)) + "s): ")
+            os.write(fd, prompt.encode("utf-8", "replace"))
+            deadline = min(ctx.deadline, time.monotonic() + wait_s)
+            buf = b""
+            while time.monotonic() < deadline:
+                if ctx.cancel_event.is_set():
+                    return "timeout"
+                r, _, _ = select.select([fd], [], [], 0.5)
+                if not r:
+                    continue
+                chunk = os.read(fd, 256)
+                if not chunk:
+                    break
+                buf += chunk
+                if b"\n" in buf or b"\r" in buf:
+                    break
+            else:
+                return "timeout"
+            line = buf.decode("utf-8", "replace").strip().splitlines()[0].strip() if buf.strip() else ""
+            if line == "approve-" + digest:
+                return "selected"
+            return "denied"
+        finally:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
 
 class _ApprovalAbort(Exception):
     pass
@@ -1522,25 +1615,10 @@ def main(argv):
             print("cancel requested for " + wid)
             return 0
         if cmd in ("approve", "reject"):
-            state_root = opts.get("state-root") or ""
-            wid = opts.get("workflow")
-            tid = opts.get("task")
-            if not state_root or not wid or not tid:
-                print("forge-runtime " + cmd + ": --state-root, --workflow, --task required", file=sys.stderr)
-                return 2
-            pending_dir = os.path.join(state_root, wid, "pending")
-            matches = [f for f in os.listdir(pending_dir) if f.startswith(tid + "-")] if os.path.isdir(pending_dir) else []
-            if not matches:
-                print("forge-runtime: no pending permission request for task " + tid, file=sys.stderr)
-                return 2
-            dec_name = sorted(matches)[-1]
-            dec_dir = os.path.join(state_root, wid, "decisions")
-            os.makedirs(dec_dir, exist_ok=True)
-            kind = "allow_once" if cmd == "approve" else "reject_once"
-            with open(os.path.join(dec_dir, dec_name), "w", encoding="utf-8") as fh:
-                json.dump({"kind": kind, "source": "forge-runtime CLI"}, fh)
-            print(cmd + " decision recorded for " + dec_name)
-            return 0
+            print("forge-runtime: file/CLI approval submission is disabled (P03-S01). "
+                  "Use limits.approval_mode='deny' (default fail-closed) or 'tty' "
+                  "with an interactive operator terminal.", file=sys.stderr)
+            return 2
         if cmd == "cleanup":
             state_root = os.path.abspath(opts.get("state-root") or "")
             wid = opts.get("workflow")
