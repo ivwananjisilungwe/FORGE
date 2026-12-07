@@ -862,8 +862,77 @@ def _verify_binding(runtime, task, snap_at_dispatch=None):
         return False, "verify evidence unavailable: " + type(e).__name__
 
 
+PROFILE_RANK = {"trusted-local": 0, "restricted": 1, "offline-readonly": 2}
+
+
+def _load_security_profile(path, where):
+    import importlib.machinery as _mach
+    _pol = os.path.join(os.path.dirname(os.path.abspath(__file__)), "forge-policy")
+    _pmod = _mach.SourceFileLoader("forge_policy_o", _pol).load_module()
+    try:
+        with open(path, encoding="utf-8") as fh:
+            prof = json.load(fh)
+    except Exception as e:
+        raise PlanError(where + ": cannot read profile: " + type(e).__name__)
+    _pmod.validate_profile(prof, where)
+    if not _pmod._profile_supported(prof["name"], _pmod._capability_probe(), prof.get("boundary")):
+        raise PlanError(where + ": profile unsupported by available OS facilities (fail closed)")
+    return prof
+
+
+def reconcile_operator_policy(plan, operator_policy):
+    """Operator policy (trusted, from the controller CLI) is the floor:
+    a plan may request tighter controls only, never looser ones. The
+    reconciled profile is what gets pinned in effective_policy and bound
+    into plan_digest (so resume refuses on any policy change)."""
+    plan = json.loads(json.dumps(plan))
+    op = operator_policy
+    if op is None:
+        return plan
+    cur = plan.get("security_profile")
+    if cur is not None:
+        if PROFILE_RANK.get(cur["name"], -1) < PROFILE_RANK.get(op["name"], -1):
+            raise PlanError("plan security profile (" + str(cur["name"]) +
+                            ") is weaker than operator policy (" + str(op["name"]) + ")")
+        if cur["name"] == op["name"] and cur.get("boundary") != op.get("boundary"):
+            raise PlanError("plan security boundary contradicts operator policy")
+        if cur["name"] == op["name"]:
+            # plan may tighten policy fields, never loosen them
+            for k, v in (op.get("policy") or {}).items():
+                pv = (cur.get("policy") or {}).get(k)
+                if k == "network":
+                    order = {"blocked": 0, "provider-only": 1, "unrestricted": 2}
+                    if order.get(pv, 99) > order.get(v, -1):
+                        raise PlanError("plan network policy is weaker than operator policy")
+                elif k in ("shell_execution", "untrusted_code_execution"):
+                    if pv is True and v is False:
+                        raise PlanError("plan " + k + " is weaker than operator policy")
+                elif k == "workspace_writable":
+                    if pv is True and v is False:
+                        raise PlanError("plan workspace_writable is weaker than operator policy")
+                elif k == "read_only":
+                    if pv is False and v is True:
+                        raise PlanError("plan read_only is weaker than operator policy")
+                elif k == "approval_mode":
+                    if pv == "tty" and v == "deny":
+                        raise PlanError("plan approval_mode is weaker than operator policy")
+        effective = cur
+    else:
+        effective = op
+        plan["security_profile"] = json.loads(json.dumps(op))
+    canon = json.dumps(effective, sort_keys=True, separators=(",", ":"))
+    plan["effective_policy"] = {"profile": effective["name"],
+                                "boundary": effective.get("boundary", "none"),
+                                "policy_digest": hashlib.sha256(canon.encode("utf-8")).hexdigest(),
+                                "source": "operator" if cur is None or effective is op else "plan<=operator"}
+    return plan
+
+
 class Runtime:
-    def __init__(self, plan, workspace, state_root, adapters=None, clock=None, rand=None):
+    def __init__(self, plan, workspace, state_root, adapters=None, clock=None, rand=None,
+                 operator_policy=None):
+        if operator_policy is not None:
+            plan = reconcile_operator_policy(plan, operator_policy)
         self.plan = plan
         self.workspace = os.path.abspath(workspace)
         self.store = Store(state_root, plan["workflow_id"])
@@ -1985,8 +2054,12 @@ def main(argv):
             plan = _read_plan(opts.get("plan", ""))
             workspace = os.path.abspath(opts.get("workspace") or os.getcwd())
             state_root = os.path.abspath(opts.get("state-root") or os.path.join(workspace, ".forge", "runtime-state"))
+            op_policy = None
+            if opts.get("security-policy"):
+                op_policy = _load_security_profile(opts["security-policy"], "operator security policy")
             runtime = Runtime(plan, workspace, state_root,
-                              adapters={"fixture": FixtureAdapter(), "acp": AcpAdapter()})
+                              adapters={"fixture": FixtureAdapter(), "acp": AcpAdapter()},
+                              operator_policy=op_policy)
             task_by_id = {t["id"]: t for t in plan["tasks"]}
             for t in plan["tasks"]:
                 t["_limits"] = plan["limits"]
