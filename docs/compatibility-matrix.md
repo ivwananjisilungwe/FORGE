@@ -24,6 +24,7 @@ unstable/dev), UNSUPPORTED (shown not to work for the stated purpose).
 | Direct OpenCode DB schema dependence | UNSUPPORTED (by design) | forge-doctor never reads the DB; avoids schema coupling |
 
 | forge-verify (P06) | VERIFIED (Linux, offline) | Typed plans, operator policy templates, digest-bound evidence; stdlib only |
+| forge-interact (P07) | VERIFIED (Linux, offline) | Read-mostly projection of runtime/intelligence/verify state; no approval channel; stdlib only |
 | forge-context (P04) | VERIFIED (Linux) | Offline lexical index/packs; stdlib only; no provider calls |
 
 Detection: tools/forge-doctor implements this matrix at runtime

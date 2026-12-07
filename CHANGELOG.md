@@ -2,6 +2,23 @@
 
 All notable changes to FORGE. Format: Keep a Changelog; Versioning: SemVer.
 
+## [0.4.0-alpha.2] - 2026-12-07
+
+FORGE interaction engine: bounded read-mostly terminal projection
+over runtime checkpoints, intelligence health/graphs, and verification
+evidence (docs/interact.md, docs/adr-interact.md).
+
+### Added
+- tools/forge-interact: doctor/status/inspect/summary/events/watch
+  from one normalized v1 projection; incremental tail with rotation
+  gaps; sanitized bounded rendering; scoped cancel/resume delegated
+  to forge-runtime. No approval channel.
+
+### Known limitations
+- Direct host-agent activity has no engine events and is shown as
+  host-managed/unobservable, never invented.
+- Live-model journeys were quota-blocked at qualification time.
+
 ## [0.4.0-alpha.1] - 2026-12-07
 
 FORGE verify engine: typed verification plans, operator-owned check

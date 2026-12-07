@@ -30,7 +30,7 @@ PUBLIC_ALLOWLIST = [
     "distribution",
     "tools",
     "tests/test_p01.py", "tests/test_p02.py", "tests/test_p02r.py", "tests/test_p03.py",
-    "examples", "docs/runtime.md", "docs/adr-runtime.md", "docs/context.md", "docs/adr-context.md", "docs/intelligence.md", "docs/adr-intelligence.md", "docs/verify.md", "tests/test_p06.py",
+    "examples", "docs/runtime.md", "docs/adr-runtime.md", "docs/context.md", "docs/adr-context.md", "docs/intelligence.md", "docs/adr-intelligence.md", "docs/verify.md", "docs/interact.md", "docs/adr-interact.md", "tests/test_p06.py", "tests/test_p07.py",
     "tests/benchmarks",
     "docs/compatibility-matrix.md", "docs/permissions.md", "docs/install.md", "docs/skills-provenance.md",
     "docs/troubleshooting.md", "docs/third-party-notices.md",
