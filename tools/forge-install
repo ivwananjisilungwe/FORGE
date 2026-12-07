@@ -101,7 +101,7 @@ def build_plan(source):
         plan.append((readme, os.path.join("forge", "README.md")))
     # Runtime documentation + examples ship under forge/ so installed
     # agents can discover the plan schema without the repository.
-    for rel in ("docs/runtime.md", "docs/adr-runtime.md"):
+    for rel in ("docs/runtime.md", "docs/adr-runtime.md", "docs/context.md", "docs/adr-context.md"):
         doc = os.path.join(repo_root(), rel)
         if os.path.isfile(doc):
             plan.append((doc, os.path.join("forge", rel)))
