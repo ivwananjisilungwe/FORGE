@@ -66,6 +66,24 @@ def config_summary(config_dir):
     return summary
 
 
+def _sibling_tool(name):
+    sib = os.path.join(os.path.dirname(os.path.abspath(__file__)), name)
+    info = {"present": False, "path": None, "version": None, "schema_version": None}
+    if os.path.isfile(sib):
+        info["present"] = True
+        info["path"] = sib
+        try:
+            import subprocess as _spx
+            v = _spx.run([sib, "--version"], capture_output=True, text=True, timeout=10)
+            info["version"] = (v.stdout or "").strip() or None
+            d = _spx.run([sib, "doctor", "--json"], capture_output=True, text=True, timeout=15)
+            if d.returncode == 0:
+                info["schema_version"] = json.loads(d.stdout).get("schema_version")
+        except Exception:
+            pass
+    return info
+
+
 def detect():
     home = os.path.expanduser("~")
     xdg_config = os.environ.get("XDG_CONFIG_HOME") or os.path.join(home, ".config")
@@ -108,6 +126,8 @@ def detect():
             pass
     return {
         "tool": "forge-doctor/1",
+        "context": _sibling_tool("forge-context"),
+        "intelligence": _sibling_tool("forge-intelligence"),
         "runtime": runtime,
         "binaries": binaries,
         "bundled_servers": bundled,
@@ -128,6 +148,10 @@ def main(argv):
         print(json.dumps(report, indent=2))
     else:
         print("FORGE doctor - OpenCode environment detection")
+        ct = report.get("context") or {}
+        print("forge-context: present=" + str(ct.get("present")) + " version=" + str(ct.get("version")))
+        it = report.get("intelligence") or {}
+        print("forge-intelligence: present=" + str(it.get("present")) + " version=" + str(it.get("version")) + " schema=" + str(it.get("schema_version")))
         rt = report.get("runtime") or {}
         print("forge-runtime: present=" + str(rt.get("present")) + " version=" + str(rt.get("version")) + " schema=" + str(rt.get("schema_version")))
         for name, info in report["binaries"].items():

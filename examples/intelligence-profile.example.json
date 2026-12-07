@@ -1,0 +1,14 @@
+{
+  "task_id": "example-1",
+  "work_class": "implementation",
+  "risk_tier": "medium",
+  "est_context_tokens": 6000,
+  "dependencies": 0,
+  "requires_tools": true,
+  "modalities": [
+    "text"
+  ],
+  "max_cost_usd": 0,
+  "deadline_s": 1800,
+  "allow_cold_start": true
+}

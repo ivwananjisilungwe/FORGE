@@ -1,0 +1,1027 @@
+#!/usr/bin/env python3
+"""forge-intelligence - provider-independent routing policy for FORGE.
+
+Deterministic route selection over an operator-authorized catalog,
+persistent pool health with circuit breaking, budget reservations,
+evidence profiles, and continuity graphs. Never grants spend or
+permissions: the operator owns policy; this tool only selects among
+already-authorized, currently-eligible routes and fails closed.
+
+Exit codes: 0 ok, 1 no eligible route / task failed evidence-wise,
+2 usage/validation, 3 corrupt/stale state, 4 lock conflict.
+"""
+import calendar
+import fcntl
+import hashlib
+import json
+import os
+import random
+import re
+import sys
+import time
+
+SCHEMA_VERSION = 1
+POLICY_VERSION = 1
+MAX_CATALOG_ROUTES = 200
+MAX_OBSERVATIONS = 100000
+OBS_KEEP = 10000
+MAX_GRAPH_NODES = 500
+ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$")
+WORK_CLASSES = {"small_fix", "implementation", "debugging", "review",
+                "architecture", "ui_ux", "research", "test", "security", "release"}
+RISK_TIERS = {"low", "medium", "high"}
+FAILURE_CATEGORIES = {"quota_exhausted", "transient_rate_limit", "transient_transport",
+                      "timeout", "provider_unavailable", "auth_required",
+                      "permission_denied", "invalid_request", "context_too_large",
+                      "budget_exhausted", "cancelled", "uncertain_effect",
+                      "integrity_failure", "unknown", "success"}
+RETRYABLE = {"quota_exhausted", "transient_rate_limit", "transient_transport",
+             "timeout", "provider_unavailable"}
+ROUTE_KEYS = {"id", "provider", "model", "variant", "pool", "billing", "authorization",
+              "capabilities", "limits", "provenance"}
+BILLING_KEYS = {"class", "evidence", "expires_at"}
+AUTH_KEYS = {"status", "scope", "expires_at"}
+CAP_KEYS = {"context_tokens", "tools", "structured", "modalities"}
+ROUTE_LIMIT_KEYS = {"max_cost_usd_per_task"}
+PROFILE_KEYS = {"task_id", "work_class", "risk_tier", "est_context_tokens",
+                "dependencies", "requires_tools", "requires_structured",
+                "modalities", "max_cost_usd", "deadline_s", "allow_cold_start",
+                "preferred_route"}
+GRAPH_NODE_KINDS = {"implementation", "offline_verification", "live_verification",
+                    "security", "publication"}
+GRAPH_STATES = {"ready", "running", "completed", "failed", "blocked_external",
+                "blocked_security", "blocked_dependency", "uncertain",
+                "cancelled", "not_run"}
+GRAPH_TRANSITIONS = {
+    "ready": {"running", "blocked_dependency", "cancelled"},
+    "running": {"completed", "failed", "uncertain", "blocked_external", "blocked_security"},
+    "blocked_external": {"ready", "cancelled"},
+    "blocked_security": {"ready", "cancelled"},
+    "blocked_dependency": {"ready", "cancelled"},
+    "uncertain": {"ready", "failed", "cancelled"},
+    "not_run": {"ready", "blocked_dependency", "cancelled"},
+    "completed": set(), "failed": set(), "cancelled": set(),
+}
+
+
+class IntelError(Exception):
+    def __init__(self, message, code=2):
+        super().__init__(message)
+        self.code = code
+
+
+def _now_iso(now_ts=None):
+    return time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(now_ts))
+
+
+def _now_ts():
+    override = os.environ.get("FORGE_INTEL_NOW")
+    if override:
+        try:
+            return float(override)
+        except ValueError:
+            pass
+    return time.time()
+
+
+def _parse_iso(s):
+    if not isinstance(s, str):
+        return None
+    try:
+        return calendar.timegm(time.strptime(s, "%Y-%m-%dT%H:%M:%SZ"))
+    except (ValueError, OverflowError):
+        return None
+
+
+def _is_num(v):
+    return isinstance(v, (int, float)) and not isinstance(v, bool)
+
+
+def _check_keys(obj, allowed, where):
+    unknown = set(obj.keys()) - allowed
+    if unknown:
+        raise IntelError(where + ": unknown field(s): " + ", ".join(sorted(unknown)))
+
+
+def _builtin_catalog():
+    routes = []
+    for rid, model in (("opencode-subq-free", "opencode/subq-savant-1.4-free"),
+                       ("opencode-tinsel-free", "opencode/tinsel-alpha-free")):
+        routes.append({
+            "id": rid, "provider": "opencode", "model": model, "pool": "opencode-free",
+            "billing": {"class": "free",
+                        "evidence": "runtime zero-cost allowlist (P03); verify current quota via health state"},
+            "authorization": {"status": "authorized", "scope": "*"},
+            "capabilities": {"context_tokens": None, "tools": True,
+                             "structured": False, "modalities": ["text"]},
+            "limits": {"max_cost_usd_per_task": 0},
+            "provenance": {"source": "builtin", "ts": "builtin"},
+        })
+    return {"schema_version": SCHEMA_VERSION, "routes": routes}
+
+
+def validate_catalog(cat):
+    if not isinstance(cat, dict):
+        raise IntelError("catalog must be an object")
+    _check_keys(cat, {"schema_version", "routes"}, "catalog")
+    if cat.get("schema_version") != SCHEMA_VERSION:
+        raise IntelError("unsupported catalog schema_version")
+    routes = cat.get("routes")
+    if not isinstance(routes, list) or len(routes) > MAX_CATALOG_ROUTES:
+        raise IntelError("catalog.routes must be a list of <=200 routes")
+    seen = set()
+    for i, r in enumerate(routes):
+        where = "routes[%d]" % i
+        if not isinstance(r, dict):
+            raise IntelError(where + ": must be an object")
+        _check_keys(r, ROUTE_KEYS, where)
+        rid = r.get("id")
+        if not isinstance(rid, str) or not ID_RE.match(rid):
+            raise IntelError(where + ": id invalid")
+        if rid in seen:
+            raise IntelError(where + ": duplicate route id " + rid)
+        seen.add(rid)
+        for f in ("provider", "model", "pool"):
+            if not isinstance(r.get(f), str) or not r[f] or len(r[f]) > 200:
+                raise IntelError(where + ": " + f + " invalid")
+        if r.get("variant") is not None and (not isinstance(r["variant"], str) or len(r["variant"]) > 100):
+            raise IntelError(where + ": variant invalid")
+        billing = r.get("billing") or {}
+        _check_keys(billing, BILLING_KEYS, where + ".billing")
+        if billing.get("class") not in ("free", "paid", "unknown"):
+            raise IntelError(where + ".billing.class must be free|paid|unknown")
+        if billing.get("class") == "free" and not billing.get("evidence"):
+            raise IntelError(where + ".billing: free class requires evidence")
+        if billing.get("expires_at") is not None and _parse_iso(billing["expires_at"]) is None:
+            raise IntelError(where + ".billing.expires_at invalid")
+        auth = r.get("authorization") or {}
+        _check_keys(auth, AUTH_KEYS, where + ".authorization")
+        if auth.get("status") not in ("authorized", "none", "expired"):
+            raise IntelError(where + ".authorization.status invalid")
+        scope = auth.get("scope", "*")
+        if scope != "*" and (not isinstance(scope, list) or not all(s in WORK_CLASSES for s in scope)):
+            raise IntelError(where + ".authorization.scope invalid")
+        caps = r.get("capabilities") or {}
+        _check_keys(caps, CAP_KEYS, where + ".capabilities")
+        ct = caps.get("context_tokens")
+        if ct is not None and (not isinstance(ct, int) or isinstance(ct, bool) or not (1 <= ct <= 4000000)):
+            raise IntelError(where + ".capabilities.context_tokens invalid")
+        for b in ("tools", "structured"):
+            if b in caps and not isinstance(caps[b], bool):
+                raise IntelError(where + ".capabilities." + b + " must be boolean")
+        mods = caps.get("modalities", ["text"])
+        if not isinstance(mods, list) or not all(isinstance(m, str) and len(m) <= 32 for m in mods):
+            raise IntelError(where + ".capabilities.modalities invalid")
+        lim = r.get("limits") or {}
+        _check_keys(lim, ROUTE_LIMIT_KEYS, where + ".limits")
+        mc = lim.get("max_cost_usd_per_task")
+        if mc is not None and (not _is_num(mc) or mc < 0):
+            raise IntelError(where + ".limits.max_cost_usd_per_task invalid")
+        prov = r.get("provenance") or {}
+        if prov.get("source") not in ("operator", "builtin", "provider"):
+            raise IntelError(where + ".provenance.source must be operator|builtin|provider")
+    return cat
+
+
+def load_catalog(catalog_path=None, config_dir=None):
+    path = catalog_path
+    if not path and config_dir:
+        cand = os.path.join(config_dir, "catalog.json")
+        if os.path.isfile(cand):
+            path = cand
+    if not path:
+        return _builtin_catalog(), "builtin"
+    try:
+        with open(path, encoding="utf-8") as fh:
+            cat = json.load(fh)
+    except Exception as e:
+        raise IntelError("catalog unreadable/corrupt: " + type(e).__name__, code=3)
+    validate_catalog(cat)
+    builtin = {r["id"]: r for r in _builtin_catalog()["routes"]}
+    merged = dict(builtin)
+    for r in cat["routes"]:
+        merged[r["id"]] = r
+    return {"schema_version": SCHEMA_VERSION,
+            "routes": [merged[k] for k in sorted(merged)]}, path
+
+
+def validate_profile(p):
+    if not isinstance(p, dict):
+        raise IntelError("profile must be an object")
+    _check_keys(p, PROFILE_KEYS, "profile")
+    tid = p.get("task_id")
+    if not isinstance(tid, str) or not ID_RE.match(tid):
+        raise IntelError("profile.task_id invalid")
+    if p.get("work_class") not in WORK_CLASSES:
+        raise IntelError("profile.work_class invalid")
+    if p.get("risk_tier", "low") not in RISK_TIERS:
+        raise IntelError("profile.risk_tier invalid")
+    est = p.get("est_context_tokens")
+    if est is not None and (not isinstance(est, int) or isinstance(est, bool) or not (0 <= est <= 4000000)):
+        raise IntelError("profile.est_context_tokens invalid")
+    deps = p.get("dependencies", 0)
+    if not isinstance(deps, int) or isinstance(deps, bool) or not (0 <= deps <= 10000):
+        raise IntelError("profile.dependencies invalid")
+    for b in ("requires_tools", "requires_structured", "allow_cold_start"):
+        if b in p and not isinstance(p[b], bool):
+            raise IntelError("profile." + b + " must be boolean")
+    mods = p.get("modalities", ["text"])
+    if not isinstance(mods, list) or not all(isinstance(m, str) and len(m) <= 32 for m in mods):
+        raise IntelError("profile.modalities invalid")
+    mc = p.get("max_cost_usd", 0)
+    if not _is_num(mc) or mc < 0:
+        raise IntelError("profile.max_cost_usd invalid")
+    dl = p.get("deadline_s")
+    if dl is not None and (not _is_num(dl) or not (1 <= dl <= 86400)):
+        raise IntelError("profile.deadline_s invalid")
+    if p.get("preferred_route") is not None and not ID_RE.match(str(p["preferred_route"])):
+        raise IntelError("profile.preferred_route invalid")
+    return p
+
+
+# ---------------- state ----------------
+
+def state_base(state_root=None):
+    if state_root:
+        return os.path.abspath(state_root)
+    xdg = os.environ.get("XDG_STATE_HOME")
+    if xdg:
+        return os.path.join(xdg, "forge-intelligence")
+    return os.path.join(os.path.expanduser("~"), ".local", "state", "forge-intelligence")
+
+
+def config_base():
+    xdg = os.environ.get("XDG_CONFIG_HOME")
+    if xdg:
+        return os.path.join(xdg, "forge-intelligence")
+    return os.path.join(os.path.expanduser("~"), ".config", "forge-intelligence")
+
+
+def _atomic_write_json(path, obj):
+    d = os.path.dirname(path)
+    os.makedirs(d, exist_ok=True)
+    tmp = path + ".tmp-" + str(os.getpid())
+    with open(tmp, "w", encoding="utf-8") as fh:
+        fh.write(json.dumps(obj))
+        fh.flush()
+        os.fsync(fh.fileno())
+    try:
+        os.chmod(tmp, 0o600)
+    except OSError:
+        pass
+    os.replace(tmp, path)
+
+
+def _load_json(path, default):
+    if not os.path.isfile(path):
+        return default
+    try:
+        with open(path, encoding="utf-8") as fh:
+            return json.load(fh)
+    except Exception as e:
+        raise IntelError("corrupt state file " + os.path.basename(path) + ": " + type(e).__name__, code=3)
+
+
+class _Locked:
+    def __init__(self, path):
+        self.path = path
+        self.fh = None
+    def __enter__(self):
+        os.makedirs(os.path.dirname(self.path), exist_ok=True)
+        self.fh = open(self.path, "a+", encoding="utf-8")
+        try:
+            fcntl.flock(self.fh.fileno(), fcntl.LOCK_EX)
+        except OSError:
+            try:
+                self.fh.close()
+            except Exception:
+                pass
+            raise IntelError("state lock held by another process", code=4)
+        return self
+    def __exit__(self, *exc):
+        if self.fh is not None:
+            try:
+                fcntl.flock(self.fh.fileno(), fcntl.LOCK_UN)
+                self.fh.close()
+            except OSError:
+                pass
+
+
+def load_health(base):
+    h = _load_json(os.path.join(base, "health.json"),
+                   {"schema_version": SCHEMA_VERSION, "pools": {}, "routes": {}})
+    if h.get("schema_version") != SCHEMA_VERSION:
+        raise IntelError("unsupported health schema_version", code=3)
+    return h
+
+
+def load_budgets(base):
+    b = _load_json(os.path.join(base, "budgets.json"),
+                   {"schema_version": SCHEMA_VERSION, "ceilings": {"max_cost_usd_total": 0},
+                    "reservations": {}, "spent": {}, "unknown_cost_routes": []})
+    if b.get("schema_version") != SCHEMA_VERSION:
+        raise IntelError("unsupported budgets schema_version", code=3)
+    return b
+
+
+def _append_obs(base, rec):
+    fn = "fixtures.jsonl" if rec.get("fixture") else "observations.jsonl"
+    path = os.path.join(base, fn)
+    with open(path, "a", encoding="utf-8") as fh:
+        fh.write(json.dumps(rec, sort_keys=True) + "\n")
+    # bound: trim to keep last OBS_KEEP
+    try:
+        with open(path, encoding="utf-8") as fh:
+            lines = fh.readlines()
+        if len(lines) > OBS_KEEP * 2:
+            with open(path, "w", encoding="utf-8") as fh:
+                fh.writelines(lines[-OBS_KEEP:])
+    except OSError:
+        pass
+
+
+def load_observations(base, fixture=False):
+    path = os.path.join(base, "fixtures.jsonl" if fixture else "observations.jsonl")
+    if not os.path.isfile(path):
+        return []
+    out = []
+    with open(path, encoding="utf-8") as fh:
+        for line in fh:
+            line = line.strip()
+            if not line:
+                continue
+            try:
+                out.append(json.loads(line))
+            except ValueError:
+                raise IntelError("corrupt observations file", code=3)
+    return out
+
+
+
+
+# ---------------- health / circuit breaker ----------------
+
+def _pool_state(health, pool, now_ts):
+    """Returns (effective_state, retry_at_ts|None)."""
+    p = health.get("pools", {}).get(pool)
+    if not p:
+        return "unknown", None
+    st = p.get("state", "unknown")
+    retry_at = _parse_iso(p.get("retry_at")) if p.get("retry_at") else None
+    if st in ("open", "cooldown") and retry_at is not None:
+        if now_ts >= retry_at:
+            return "half_open", retry_at
+        return st, retry_at
+    return st, retry_at
+
+
+def record_observation(base, rec, now_ts=None):
+    now_ts = _now_ts() if now_ts is None else now_ts
+    if rec.get("category") == "transient_429":
+        rec = dict(rec)
+        rec["category"] = "transient_rate_limit"
+    cat = rec["category"]
+    pool = rec["pool"]
+    route_id = rec["route_id"]
+    with _Locked(os.path.join(base, "state.lock")):
+        health = load_health(base)
+        pools = health.setdefault("pools", {})
+        routes = health.setdefault("routes", {})
+        rstate = routes.setdefault(route_id, {"failures": 0, "last_category": None, "last_ts": None})
+        pstate = pools.setdefault(pool, {"state": "available", "retry_at": None,
+                                         "consecutive_failures": 0, "last_category": None,
+                                         "last_ts": None, "lease": None})
+        rstate["last_category"] = cat
+        rstate["last_ts"] = _now_iso(now_ts)
+        pstate["last_category"] = cat
+        pstate["last_ts"] = _now_iso(now_ts)
+        if cat == "success":
+            rstate["failures"] = 0
+            pstate["consecutive_failures"] = 0
+            pstate["state"] = "available"
+            pstate["retry_at"] = None
+            pstate["lease"] = None
+        elif cat == "auth_required":
+            rstate["state"] = "auth_required"
+            rstate["failures"] = int(rstate.get("failures", 0)) + 1
+        elif cat == "quota_exhausted":
+            rstate["failures"] = int(rstate.get("failures", 0)) + 1
+            raise_s = rec.get("retry_after_s")
+            if not _is_num(raise_s) or float(raise_s) <= 0:
+                raise_s = 3600.0
+            raise_s = min(float(raise_s), 86400.0)
+            pstate["state"] = "open"
+            pstate["retry_at"] = _now_iso(now_ts + raise_s)
+            pstate["lease"] = None
+            pstate["consecutive_failures"] = int(pstate.get("consecutive_failures", 0)) + 1
+        elif cat in RETRYABLE:
+            rstate["failures"] = int(rstate.get("failures", 0)) + 1
+            pstate["consecutive_failures"] = int(pstate.get("consecutive_failures", 0)) + 1
+            raise_s = rec.get("retry_after_s")
+            backoff = min(300.0, 2.0 ** min(pstate["consecutive_failures"], 8))
+            wait_s = float(raise_s) if _is_num(raise_s) and float(raise_s) > 0 else backoff
+            wait_s = min(wait_s, 3600.0)
+            pstate["state"] = "cooldown"
+            pstate["retry_at"] = _now_iso(now_ts + wait_s)
+        else:
+            # permission_denied / invalid_request / integrity / unknown:
+            # route-local failure, pool availability unchanged.
+            rstate["failures"] = int(rstate.get("failures", 0)) + 1
+        _atomic_write_json(os.path.join(base, "health.json"), health)
+        rec2 = dict(rec)
+        rec2["ts"] = _now_iso(now_ts)
+        _append_obs(base, rec2)
+    return rec
+
+
+def acquire_lease(base, pool, lease_id, ttl_s=120, now_ts=None):
+    now_ts = _now_ts() if now_ts is None else now_ts
+    with _Locked(os.path.join(base, "state.lock")):
+        health = load_health(base)
+        pools = health.setdefault("pools", {})
+        pstate = pools.setdefault(pool, {"state": "unknown", "retry_at": None,
+                                         "consecutive_failures": 0, "lease": None})
+        lease = pstate.get("lease")
+        if lease and _parse_iso(lease.get("expires_at")) and _parse_iso(lease["expires_at"]) > now_ts \
+                and lease.get("id") != lease_id:
+            return False
+        pstate["lease"] = {"id": lease_id, "expires_at": _now_iso(now_ts + ttl_s)}
+        _atomic_write_json(os.path.join(base, "health.json"), health)
+        return True
+
+
+# ---------------- budgets ----------------
+
+def budget_reserve(base, task_id, route, est_cost_usd, now_ts=None):
+    """Returns reservation id. Raises IntelError(3) when over ceiling."""
+    now_ts = _now_ts() if now_ts is None else now_ts
+    with _Locked(os.path.join(base, "state.lock")):
+        budgets = load_budgets(base)
+        ceilings = budgets.setdefault("ceilings", {})
+        cap_total = ceilings.get("max_cost_usd_total", 0)
+        if not _is_num(cap_total):
+            raise IntelError("budget ceiling invalid", code=3)
+        billing = (route.get("billing") or {}).get("class")
+        if est_cost_usd is None:
+            if billing != "free":
+                raise IntelError("budget: unknown cost for non-free route declined", code=3)
+            est_cost_usd = 0.0
+        active = sum(float(r.get("amount_est") or 0) for r in budgets.get("reservations", {}).values()
+                     if r.get("state") == "reserved")
+        spent = sum(float(v) for v in budgets.get("spent", {}).values() if _is_num(v))
+        if float(cap_total) <= 0 and float(est_cost_usd) > 0:
+            raise IntelError("budget: positive estimated cost exceeds zero ceiling", code=3)
+        if float(cap_total) > 0 and active + spent + float(est_cost_usd) > float(cap_total):
+            raise IntelError("budget: reservation would exceed ceiling", code=3)
+        res_id = hashlib.sha256(os.urandom(16)).hexdigest()[:16]
+        budgets.setdefault("reservations", {})[res_id] = {
+            "task_id": task_id, "route_id": route["id"], "pool": route.get("pool"),
+            "amount_est": float(est_cost_usd), "state": "reserved", "ts": _now_iso(now_ts)}
+        _atomic_write_json(os.path.join(base, "budgets.json"), budgets)
+        return res_id
+
+
+def budget_settle(base, res_id, actual_cost_usd, now_ts=None):
+    now_ts = _now_ts() if now_ts is None else now_ts
+    with _Locked(os.path.join(base, "state.lock")):
+        budgets = load_budgets(base)
+        res = budgets.get("reservations", {}).get(res_id)
+        if not res or res.get("state") != "reserved":
+            raise IntelError("reservation not found or already settled", code=3)
+        res["state"] = "settled"
+        res["settled_at"] = _now_iso(now_ts)
+        if _is_num(actual_cost_usd):
+            spent = budgets.setdefault("spent", {})
+            spent[res["route_id"]] = round(float(spent.get(res["route_id"], 0.0)) + float(actual_cost_usd), 6)
+        else:
+            unknown = budgets.setdefault("unknown_cost_routes", [])
+            if res["route_id"] not in unknown:
+                unknown.append(res["route_id"])
+        _atomic_write_json(os.path.join(base, "budgets.json"), budgets)
+        return res
+
+
+def budget_release(base, res_id):
+    with _Locked(os.path.join(base, "state.lock")):
+        budgets = load_budgets(base)
+        res = budgets.get("reservations", {}).get(res_id)
+        if res and res.get("state") == "reserved":
+            res["state"] = "released"
+            _atomic_write_json(os.path.join(base, "budgets.json"), budgets)
+        return res
+
+
+# ---------------- routing decision ----------------
+
+def _live_stats(observations, route_id, work_class):
+    live = [o for o in observations if o.get("route_id") == route_id
+            and not o.get("fixture") and o.get("work_class") in (work_class, None)]
+    n = len(live)
+    succ = sum(1 for o in live if o.get("acceptance") == "pass")
+    durs = sorted(float(o["duration_s"]) for o in live if _is_num(o.get("duration_s")))
+    toks = sorted(float(o["input_tokens"]) for o in live if _is_num(o.get("input_tokens")))
+    def med(xs):
+        if not xs:
+            return None
+        m = len(xs) // 2
+        return xs[m] if len(xs) % 2 else (xs[m - 1] + xs[m]) / 2.0
+    return {"n": n, "success_rate": (succ / n if n else None),
+            "median_duration_s": med(durs), "median_input_tokens": med(toks)}
+
+
+def decide(profile, catalog, health, observations, now_ts=None):
+    now_ts = _now_ts() if now_ts is None else now_ts
+    validate_profile(profile)
+    validate_catalog(catalog)
+    max_cost = float(profile.get("max_cost_usd", 0))
+    est_ctx = profile.get("est_context_tokens")
+    ranked = []
+    excluded = []
+    for route in catalog["routes"]:
+        rid = route["id"]
+        reasons_ex = []
+        billing = route.get("billing") or {}
+        auth = route.get("authorization") or {}
+        caps = route.get("capabilities") or {}
+        lim = route.get("limits") or {}
+        if auth.get("status") != "authorized":
+            reasons_ex.append("not_authorized")
+        elif auth.get("expires_at") and _parse_iso(auth["expires_at"]) is not None \
+                and _parse_iso(auth["expires_at"]) <= now_ts:
+            reasons_ex.append("authorization_expired")
+        scope = auth.get("scope", "*")
+        if scope != "*" and profile["work_class"] not in (scope or []):
+            reasons_ex.append("task_class_not_allowed")
+        bclass = billing.get("class")
+        if max_cost <= 0:
+            if bclass != "free":
+                reasons_ex.append("billing_not_free_zero_cap")
+            if _is_num(lim.get("max_cost_usd_per_task")) and float(lim["max_cost_usd_per_task"]) > 0:
+                reasons_ex.append("route_cost_cap_positive")
+        else:
+            if bclass == "unknown":
+                reasons_ex.append("billing_unknown")
+            elif _is_num(lim.get("max_cost_usd_per_task")) \
+                    and float(lim["max_cost_usd_per_task"]) > max_cost:
+                reasons_ex.append("route_task_cost_above_profile_cap")
+        if profile.get("requires_tools") and caps.get("tools") is not True:
+            reasons_ex.append("tools_required")
+        if profile.get("requires_structured") and caps.get("structured") is not True:
+            reasons_ex.append("structured_required")
+        need_mods = set(profile.get("modalities", ["text"]))
+        have_mods = set(caps.get("modalities", ["text"]))
+        if not need_mods.issubset(have_mods):
+            reasons_ex.append("modality_missing")
+        cap_ctx = caps.get("context_tokens")
+        if est_ctx is not None:
+            if isinstance(cap_ctx, int) and not isinstance(cap_ctx, bool) and cap_ctx < est_ctx:
+                reasons_ex.append("context_capacity_insufficient")
+            elif cap_ctx is None:
+                reasons_ex.append("context_capacity_unknown")
+        est_state, retry_at = _pool_state(health, route.get("pool"), now_ts)
+        probe = False
+        if est_state in ("open", "cooldown"):
+            reasons_ex.append("pool_" + est_state)
+        elif est_state == "half_open":
+            probe = True
+        elif est_state == "auth_required":
+            reasons_ex.append("pool_auth_required")
+        elif est_state == "disabled":
+            reasons_ex.append("pool_disabled")
+        rhealth = (health.get("routes") or {}).get(rid) or {}
+        if rhealth.get("state") == "auth_required":
+            reasons_ex.append("route_auth_required")
+        if reasons_ex:
+            excluded.append({"route_id": rid, "reasons": reasons_ex})
+            continue
+        stats = _live_stats(observations, rid, profile["work_class"])
+        n = stats["n"]; succ = stats["success_rate"]
+        prior_rate = ((succ or 0) * n + 2.0) / (n + 4.0) if n else 0.5
+        score = 40.0 * prior_rate
+        if stats["median_duration_s"] is not None:
+            score -= min(10.0, float(stats["median_duration_s"]))
+        if stats["median_input_tokens"] is not None:
+            score -= min(10.0, float(stats["median_input_tokens"]) / 10000.0)
+        if probe:
+            score -= 5.0
+        recency = None
+        ranked.append({"route_id": rid, "model": route.get("model"), "pool": route.get("pool"),
+                       "score": round(score, 3), "probe": probe,
+                       "stats": stats, "reasons": (["half_open_probe"] if probe else [])})
+    ranked.sort(key=lambda r: (-r["score"], r["route_id"]))
+    pref = profile.get("preferred_route")
+    selected = None
+    if ranked:
+        selected = ranked[0]
+        if pref:
+            for r in ranked:
+                if r["route_id"] == pref:
+                    selected = r
+                    break
+    confidence = "low"
+    if selected and selected["stats"]["n"] >= 3:
+        confidence = "medium"
+    if selected and selected["stats"]["n"] >= 10:
+        confidence = "high"
+    return {"policy_version": POLICY_VERSION, "task_id": profile.get("task_id"),
+            "work_class": profile.get("work_class"),
+            "selected": selected["route_id"] if selected else None,
+            "selected_model": selected["model"] if selected else None,
+            "probe": bool(selected and selected.get("probe")),
+            "confidence": confidence,
+            "ranked": ranked, "excluded": excluded,
+            "ts": _now_iso(now_ts)}
+
+
+# ---------------- continuity graph ----------------
+
+def validate_graph(g):
+    if not isinstance(g, dict):
+        raise IntelError("graph must be an object")
+    _check_keys(g, {"schema_version", "graph_id", "title", "nodes"}, "graph")
+    if g.get("schema_version") != SCHEMA_VERSION:
+        raise IntelError("unsupported graph schema_version")
+    gid = g.get("graph_id")
+    if not isinstance(gid, str) or not ID_RE.match(gid):
+        raise IntelError("graph_id invalid")
+    nodes = g.get("nodes")
+    if not isinstance(nodes, list) or not (1 <= len(nodes) <= MAX_GRAPH_NODES):
+        raise IntelError("graph.nodes must be list of 1..500")
+    seen = set()
+    for i, n in enumerate(nodes):
+        where = "nodes[%d]" % i
+        if not isinstance(n, dict):
+            raise IntelError(where + ": must be an object")
+        _check_keys(n, {"id", "kind", "depends_on", "state", "evidence_ref", "blocker"}, where)
+        nid = n.get("id")
+        if not isinstance(nid, str) or not ID_RE.match(nid):
+            raise IntelError(where + ": id invalid")
+        if nid in seen:
+            raise IntelError(where + ": duplicate id " + nid)
+        seen.add(nid)
+        if n.get("kind") not in GRAPH_NODE_KINDS:
+            raise IntelError(where + ": kind invalid")
+        if n.get("state", "not_run") not in GRAPH_STATES:
+            raise IntelError(where + ": state invalid")
+        deps = n.get("depends_on") or []
+        if not isinstance(deps, list) or len(deps) > 100 or not all(isinstance(d, str) for d in deps):
+            raise IntelError(where + ": depends_on invalid")
+        if nid in deps:
+            raise IntelError(where + ": self-dependency")
+        b = n.get("blocker")
+        if b is not None:
+            if not isinstance(b, dict):
+                raise IntelError(where + ".blocker must be object")
+            _check_keys(b, {"category", "retry_at", "action_needed"}, where + ".blocker")
+            if b.get("category") not in ("external", "security", "dependency", "resource"):
+                raise IntelError(where + ".blocker.category invalid")
+    ids = {n["id"] for n in nodes}
+    for n in nodes:
+        for d in n.get("depends_on") or []:
+            if d not in ids:
+                raise IntelError("node " + n["id"] + ": unknown dependency " + d)
+    # cycle check (Kahn)
+    indeg = {n["id"]: len(n.get("depends_on") or []) for n in nodes}
+    children = {}
+    for n in nodes:
+        for d in n.get("depends_on") or []:
+            children.setdefault(d, []).append(n["id"])
+    q = [k for k, v in indeg.items() if v == 0]
+    seen_n = 0
+    while q:
+        x = q.pop()
+        seen_n += 1
+        for c in children.get(x, []):
+            indeg[c] -= 1
+            if indeg[c] == 0:
+                q.append(c)
+    if seen_n != len(nodes):
+        raise IntelError("graph dependency cycle")
+    return g
+
+
+def graph_ready(g):
+    by_id = {n["id"]: n for n in g["nodes"]}
+    ready = []
+    for n in g["nodes"]:
+        if n.get("state") not in ("not_run", "ready", "blocked_dependency"):
+            continue
+        if all(by_id[d].get("state") == "completed" for d in (n.get("depends_on") or [])):
+            ready.append(n["id"])
+    return ready
+
+
+def graph_explain(g, now_ts=None):
+    now_ts = _now_ts() if now_ts is None else now_ts
+    ready = graph_ready(g)
+    blocked = []
+    operator_needed = False
+    earliest_retry = None
+    for n in g["nodes"]:
+        st = n.get("state", "not_run")
+        if st in ("blocked_external", "blocked_security", "blocked_dependency", "uncertain"):
+            b = n.get("blocker") or {}
+            item = {"id": n["id"], "state": st, "category": b.get("category")}
+            if b.get("retry_at"):
+                item["retry_at"] = b["retry_at"]
+                rt = _parse_iso(b["retry_at"])
+                if rt is not None and (earliest_retry is None or rt < earliest_retry):
+                    earliest_retry = rt
+            if b.get("action_needed"):
+                item["action_needed"] = str(b["action_needed"])[:200]
+            if st == "blocked_security" or n.get("kind") == "publication":
+                if st != "ready" and n["id"] not in ready:
+                    operator_needed = True
+            blocked.append(item)
+    pub_ready = [nid for nid in ready
+                 if {x["id"]: x for x in g["nodes"]}[nid].get("kind") == "publication"]
+    return {"graph_id": g["graph_id"], "ready": ready,
+            "publication_ready": pub_ready,
+            "blocked": blocked,
+            "earliest_retry_at": _now_iso(earliest_retry) if earliest_retry else None,
+            "operator_action_required": operator_needed,
+            "counts": {s: sum(1 for n in g["nodes"] if n.get("state") == s) for s in GRAPH_STATES
+                       if any(n.get("state") == s for n in g["nodes"])}}
+
+
+def graph_transition(g, node_id, to_state):
+    by_id = {n["id"]: n for n in g["nodes"]}
+    n = by_id.get(node_id)
+    if n is None:
+        raise IntelError("unknown node: " + str(node_id))
+    cur = n.get("state", "not_run")
+    if to_state not in GRAPH_TRANSITIONS.get(cur, set()):
+        raise IntelError("illegal graph transition %s -> %s for %s" % (cur, to_state, node_id))
+    n["state"] = to_state
+    return g
+
+
+
+
+# ---------------- CLI ----------------
+
+def _emit(obj, as_json, text=None):
+    if as_json:
+        print(json.dumps(obj, indent=2, sort_keys=True))
+    else:
+        print(text if text is not None else json.dumps(obj, indent=2, sort_keys=True))
+
+
+def main(argv):
+    if not argv or argv[0] in ("-h", "--help", "help"):
+        print(__doc__)
+        return 0 if argv else 2
+    if argv[0] == "--version":
+        ver = "0.3.0-alpha.1"
+        here = os.path.dirname(os.path.abspath(__file__))
+        for cand in (os.path.join(os.path.dirname(here), "VERSION"),
+                     os.path.join(here, "VERSION")):
+            try:
+                with open(cand, encoding="utf-8") as fh:
+                    ver = fh.read().strip()
+                break
+            except OSError:
+                continue
+        print("forge-intelligence " + ver)
+        return 0
+    cmd = argv[0]
+    opts = {}
+    flags = set()
+    rest = []
+    BOOL_FLAGS = {"json", "fixture", "force"}
+    i = 1
+    while i < len(argv):
+        a = argv[i]
+        if a.startswith("--") and "=" not in a and a[2:] not in BOOL_FLAGS \
+                and i + 1 < len(argv) and not argv[i + 1].startswith("--"):
+            opts[a[2:]] = argv[i + 1]
+            i += 2
+        elif a.startswith("--"):
+            if "=" in a:
+                k, v = a[2:].split("=", 1)
+                opts[k] = v
+            else:
+                flags.add(a[2:])
+            i += 1
+        else:
+            rest.append(a)
+            i += 1
+    as_json = "json" in flags
+    base = state_base(opts.get("state-root"))
+    now_ts = _now_ts()
+    try:
+        if cmd == "doctor":
+            try:
+                cat, src = load_catalog(opts.get("catalog"), config_base())
+                routes = len(cat["routes"])
+                cat_state = "ok (" + str(src) + ")"
+            except IntelError as e:
+                cat, routes, cat_state = None, 0, "invalid: " + str(e)
+            health = load_health(base) if os.path.isfile(os.path.join(base, "health.json")) else {"pools": {}}
+            out = {"tool": "forge-intelligence", "schema_version": SCHEMA_VERSION,
+                   "policy_version": POLICY_VERSION, "catalog": cat_state,
+                   "routes": routes, "pools": health.get("pools", {}),
+                   "state_dir": base}
+            _emit(out, as_json, "forge-intelligence: catalog=" + cat_state +
+                  " routes=" + str(routes) + " pools=" + str(len(health.get("pools", {}))))
+            return 0
+        if cmd == "catalog":
+            sub = rest[0] if rest else ""
+            cat, src = load_catalog(opts.get("catalog"), config_base())
+            if sub == "validate":
+                _emit({"valid": True, "routes": len(cat["routes"]), "source": str(src)},
+                      as_json, "catalog valid: " + str(len(cat["routes"])) + " routes")
+                return 0
+            if sub == "list":
+                out = {"routes": [{"id": r["id"], "model": r["model"], "pool": r.get("pool"),
+                                   "billing": (r.get("billing") or {}).get("class"),
+                                   "authorization": (r.get("authorization") or {}).get("status")}
+                                  for r in cat["routes"]]}
+                _emit(out, as_json, "\n".join(
+                    r["id"] + " model=" + str(r["model"]) + " pool=" + str(r.get("pool")) +
+                    " billing=" + str(r.get("billing")) +
+                    " auth=" + str(r.get("authorization"))
+                    for r in out["routes"]) or "no routes")
+                return 0
+            raise IntelError("catalog subcommand must be validate|list")
+        if cmd == "decide":
+            profile_path = opts.get("profile")
+            if not profile_path:
+                raise IntelError("--profile FILE required")
+            try:
+                with open(profile_path, encoding="utf-8") as fh:
+                    profile = json.load(fh)
+            except IntelError:
+                raise
+            except Exception as e:
+                raise IntelError("profile unreadable: " + type(e).__name__, code=3)
+            validate_profile(profile)
+            cat, _src = load_catalog(opts.get("catalog"), config_base())
+            health = load_health(base)
+            obs = load_observations(base, fixture=False)
+            decision = decide(profile, cat, health, obs, now_ts=now_ts)
+            _emit(decision, as_json,
+                  "selected=" + str(decision["selected"]) + " confidence=" + decision["confidence"] +
+                  " excluded=" + str(len(decision["excluded"])))
+            return 0 if decision["selected"] else 1
+        if cmd == "observe":
+            cat, _src = load_catalog(opts.get("catalog"), config_base())
+            route_id = opts.get("route", "")
+            route = next((r for r in cat["routes"] if r["id"] == route_id), None)
+            if route is None:
+                raise IntelError("unknown route: " + route_id)
+            cat_name = opts.get("category", "")
+            if cat_name == "transient_429":
+                cat_name = "transient_rate_limit"
+            if cat_name not in FAILURE_CATEGORIES:
+                raise IntelError("category invalid")
+            def _f(name):
+                v = opts.get(name)
+                if v is None:
+                    return None
+                try:
+                    return float(v)
+                except ValueError:
+                    raise IntelError("--" + name + " must be numeric")
+            def _i(name):
+                v = opts.get(name)
+                if v is None:
+                    return None
+                try:
+                    return int(v)
+                except ValueError:
+                    raise IntelError("--" + name + " must be an integer")
+            rec = {"route_id": route_id, "pool": route.get("pool"),
+                   "category": cat_name,
+                   "work_class": opts.get("task-class"),
+                   "duration_s": _f("duration-s"),
+                   "input_tokens": _i("input-tokens"), "output_tokens": _i("output-tokens"),
+                   "cost_usd": _f("cost-usd"),
+                   "acceptance": opts.get("acceptance", "unknown"),
+                   "fixture": "fixture" in flags,
+                   "revision": opts.get("revision", "")[:80],
+                   "retry_after_s": _f("retry-after-s")}
+            record_observation(base, rec, now_ts=now_ts)
+            _emit({"recorded": True, "route_id": route_id, "category": cat_name}, as_json,
+                  "observation recorded: " + route_id + " " + cat_name)
+            return 0
+        if cmd == "lease":
+            pool = opts.get("pool", "")
+            lease_id = opts.get("id", "")
+            if not pool or not lease_id:
+                raise IntelError("--pool and --id required")
+            granted = acquire_lease(base, pool, lease_id, now_ts=now_ts)
+            _emit({"granted": granted, "pool": pool}, as_json,
+                  "lease granted" if granted else "lease denied (held)")
+            return 0 if granted else 4
+        if cmd == "reserve":
+            cat, _src = load_catalog(opts.get("catalog"), config_base())
+            route_id = opts.get("route", "")
+            route = next((r for r in cat["routes"] if r["id"] == route_id), None)
+            if route is None:
+                raise IntelError("unknown route: " + route_id)
+            est = opts.get("est-cost-usd")
+            est_v = float(est) if est is not None else None
+            if est is not None and not _is_num(est_v):
+                raise IntelError("--est-cost-usd must be numeric")
+            res_id = budget_reserve(base, opts.get("task", ""), route, est_v, now_ts=now_ts)
+            _emit({"reservation_id": res_id}, as_json, "reserved " + res_id)
+            return 0
+        if cmd == "settle":
+            res_id = opts.get("reservation", "")
+            actual = opts.get("cost-usd")
+            actual_v = float(actual) if actual is not None else None
+            res = budget_settle(base, res_id, actual_v, now_ts=now_ts)
+            _emit({"settled": res_id, "state": res["state"]}, as_json, "settled " + res_id)
+            return 0
+        if cmd == "release":
+            res = budget_release(base, opts.get("reservation", ""))
+            if not res:
+                raise IntelError("reservation not found", code=3)
+            _emit({"released": opts.get("reservation", "")}, as_json, "released")
+            return 0
+        if cmd == "budget":
+            budgets = load_budgets(base)
+            out = {"ceilings": budgets.get("ceilings", {}),
+                   "spent": budgets.get("spent", {}),
+                   "unknown_cost_routes": budgets.get("unknown_cost_routes", []),
+                   "active_reservations": sum(1 for r in budgets.get("reservations", {}).values()
+                                               if r.get("state") == "reserved")}
+            _emit(out, as_json, "budget ceilings=" + json.dumps(out["ceilings"], sort_keys=True) +
+                  " spent=" + json.dumps(out["spent"], sort_keys=True))
+            return 0
+        if cmd == "evidence":
+            sub = rest[0] if rest else ""
+            if sub == "stats":
+                cat, _src = load_catalog(opts.get("catalog"), config_base())
+                live = load_observations(base, fixture=False)
+                fixt = load_observations(base, fixture=True)
+                out = {"live": len(live), "fixture": len(fixt), "by_route_live": {}}
+                for r in cat["routes"]:
+                    out["by_route_live"][r["id"]] = _live_stats(live, r["id"], None)["n"]
+                _emit(out, as_json, "live observations=" + str(len(live)) + " fixture=" + str(len(fixt)))
+                return 0
+            if sub == "purge":
+                removed = []
+                for fn in ("observations.jsonl", "fixtures.jsonl"):
+                    p = os.path.join(base, fn)
+                    if os.path.isfile(p):
+                        os.remove(p)
+                        removed.append(fn)
+                _emit({"removed": removed}, as_json, "purged: " + (", ".join(removed) if removed else "nothing"))
+                return 0
+            raise IntelError("evidence subcommand must be stats|purge")
+        if cmd == "graph":
+            sub = rest[0] if rest else ""
+            gid = opts.get("id", "")
+            if not ID_RE.match(gid or ""):
+                raise IntelError("--id GRAPH_ID required")
+            gpath = os.path.join(base, "graphs", gid + ".json")
+            if sub == "init":
+                if os.path.isfile(gpath):
+                    raise IntelError("graph already exists", code=3)
+                with open(opts.get("file", ""), encoding="utf-8") as fh:
+                    g = json.load(fh)
+                validate_graph(g)
+                _atomic_write_json(gpath, g)
+                _emit({"graph_id": gid, "nodes": len(g["nodes"])}, as_json, "graph initialized")
+                return 0
+            if not os.path.isfile(gpath):
+                raise IntelError("no such graph: " + gid, code=3)
+            try:
+                with open(gpath, encoding="utf-8") as fh:
+                    g = json.load(fh)
+            except Exception as e:
+                raise IntelError("corrupt graph: " + type(e).__name__, code=3)
+            validate_graph(g)
+            if sub == "validate":
+                _emit({"valid": True, "nodes": len(g["nodes"])}, as_json, "graph valid")
+                return 0
+            if sub == "status":
+                out = graph_explain(g, now_ts=now_ts)
+                _emit(out, as_json, "ready=" + ",".join(out["ready"]) +
+                      " publication_ready=" + ",".join(out["publication_ready"]) +
+                      " blocked=" + str(len(out["blocked"])))
+                return 0
+            if sub == "set-state":
+                node = opts.get("node", "")
+                to_state = opts.get("state", "")
+                with _Locked(os.path.join(base, "state.lock")):
+                    g2 = graph_transition(g, node, to_state)
+                    _atomic_write_json(gpath, g2)
+                _emit({"node": node, "state": to_state}, as_json, node + " -> " + to_state)
+                return 0
+            raise IntelError("graph subcommand must be init|validate|status|set-state")
+        print("forge-intelligence: unknown command: " + cmd, file=sys.stderr)
+        return 2
+    except IntelError as e:
+        print("forge-intelligence: " + str(e), file=sys.stderr)
+        return e.code
+    except OSError as e:
+        print("forge-intelligence: filesystem error: " + str(e)[:200], file=sys.stderr)
+        return 3
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))
+

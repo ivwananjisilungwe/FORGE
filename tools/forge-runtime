@@ -58,10 +58,10 @@ FAIL_CATEGORIES = {"transient_429", "provider_unavailable", "auth", "permission_
 RETRYABLE = {"transient_429", "provider_unavailable"}
 TOP_KEYS = {"schema_version", "workflow_id", "title", "limits", "tasks"}
 LIMIT_KEYS = {"max_parallel", "deadline_s", "spend_cap_usd", "fail_fast",
-              "approval_timeout_s", "approval_mode", "load_soft_mult", "load_hard_mult",
+              "approval_timeout_s", "approval_mode", "intelligence", "load_soft_mult", "load_hard_mult",
               "mem_min_pct", "disk_min_gb"}
 TASK_KEYS = {"id", "description", "depends_on", "adapter", "action", "scope",
-             "acceptance", "timeout_s", "max_attempts", "idempotent", "model", "context"}
+             "acceptance", "timeout_s", "max_attempts", "idempotent", "model", "context", "route", "work_class"}
 SCOPE_KEYS = {"read_only", "read_paths", "write_paths"}
 ACCEPT_KEYS = {"kind", "argv", "path"}
 FIXTURE_KINDS = {"write_file", "append_file", "mkdir", "sleep", "fail", "increment", "increment_sleep", "flaky"}
@@ -191,6 +191,13 @@ def validate_plan(raw, raw_bytes_len=None):
         raise PlanError("limits.approval_timeout_s invalid")
     if norm_limits["approval_mode"] not in ("deny", "tty"):
         raise PlanError("limits.approval_mode must be 'deny' (default, fail-closed) or 'tty'")
+    intel = norm_limits.get("intelligence")
+    if intel is not None:
+        if not isinstance(intel, dict):
+            raise PlanError("limits.intelligence must be an object")
+        _check_keys(intel, {"enabled"}, "limits.intelligence")
+        if not isinstance(intel.get("enabled", False), bool):
+            raise PlanError("limits.intelligence.enabled must be boolean")
     for k in ("load_soft_mult", "load_hard_mult"):
         if not _is_num(norm_limits[k]) or not (0 < float(norm_limits[k]) <= 64):
             raise PlanError("limits." + k + " invalid")
@@ -294,6 +301,16 @@ def validate_plan(raw, raw_bytes_len=None):
             nt["model"] = model
         if context is not None:
             nt["context"] = context
+        if t.get("route") is not None:
+            nt["route"] = t["route"]
+        if t.get("work_class") is not None:
+            nt["work_class"] = t["work_class"]
+        route = t.get("route")
+        if route is not None and (not isinstance(route, str) or not ID_RE.match(route)):
+            raise PlanError(where + ": route invalid")
+        wc = t.get("work_class")
+        if wc is not None and wc not in ("small_fix", "implementation", "debugging", "review", "architecture", "ui_ux", "research", "test", "security", "release"):
+            raise PlanError(where + ": work_class invalid")
         _validate_action(nt, where)
         if nt["adapter"] == "acp":
             eff_model = model or DEFAULT_MODEL
@@ -742,6 +759,21 @@ def _load_context_pack(workspace, rel, task_id):
             + body + chr(10) + "END FORGE CONTEXT" + chr(10) + chr(10))
     return text, "fresh"
 
+
+_INTEL_MODULE = None
+
+def _load_intelligence():
+    global _INTEL_MODULE
+    if _INTEL_MODULE is not None:
+        return _INTEL_MODULE
+    import importlib.machinery
+    here = os.path.dirname(os.path.abspath(__file__))
+    cand = os.path.join(here, "forge-intelligence")
+    loader = importlib.machinery.SourceFileLoader("forge_intelligence_rt", cand)
+    _INTEL_MODULE = loader.load_module()
+    return _INTEL_MODULE
+
+
 class Runtime:
     def __init__(self, plan, workspace, state_root, adapters=None, clock=None, rand=None):
         self.plan = plan
@@ -1000,15 +1032,70 @@ class Runtime:
                 ctx.context_text = text
                 self.store.event({"event": "context_attached", "task_id": tid, "attempt": attempt_n,
                                   "detail": reason, "bytes": len(text.encode("utf-8"))})
-        adapter = self.adapters.get(task["adapter"])
+        intel_res_id = None
+        intel_base = None
+        intel_mod = None
+        intel_route = task.get("route")
+        intel_enabled = bool((self.plan["limits"].get("intelligence") or {}).get("enabled"))
         result = None
+        if intel_route or intel_enabled:
+            try:
+                intel_mod = _load_intelligence()
+                intel_base = intel_mod.state_base(os.environ.get("FORGE_INTELLIGENCE_STATE") or None)
+                _cat, _src = intel_mod.load_catalog(os.environ.get("FORGE_INTELLIGENCE_CATALOG"), intel_mod.config_base())
+                _health = intel_mod.load_health(intel_base)
+                _obs = intel_mod.load_observations(intel_base, fixture=False)
+                _profile = {"task_id": tid, "work_class": task.get("work_class", "implementation"),
+                            "est_context_tokens": (len(ctx.context_text) // 4 if getattr(ctx, "context_text", None) else None),
+                            "requires_tools": True,
+                            "max_cost_usd": float(self.plan["limits"].get("spend_cap_usd", 0)),
+                            "preferred_route": intel_route}
+                _decision = intel_mod.decide(_profile, _cat, _health, _obs)
+                if not _decision["selected"]:
+                    result = AdapterResult("failed", "validation", "intelligence: no eligible route")
+                elif intel_route and _decision["selected"] != intel_route:
+                    result = AdapterResult("failed", "validation",
+                                           "intelligence: pinned route not selected")
+                else:
+                    _route_rec = next((r for r in _cat["routes"] if r["id"] == _decision["selected"]), None)
+                    _est = 0.0 if (_route_rec.get("billing") or {}).get("class") == "free" else (_route_rec.get("limits") or {}).get("max_cost_usd_per_task")
+                    try:
+                        intel_res_id = intel_mod.budget_reserve(intel_base, tid, _route_rec, _est)
+                    except Exception as _e:
+                        result = AdapterResult("failed", "budget_exhausted", "intelligence budget: " + str(_e)[:200])
+                    else:
+                        _task2 = dict(task)
+                        _task2["model"] = _decision["selected_model"]
+                        ctx.task = _task2
+                        _rec = self._attempt_rec(tid)
+                        if _rec is not None:
+                            _rec["route_id"] = _decision["selected"]
+                            _rec["route_probe"] = bool(_decision.get("probe"))
+                            self.store.save()
+                        self.store.event({"event": "route_selected", "task_id": tid, "attempt": attempt_n,
+                                          "detail": _decision["selected"]})
+            except Exception as _e:
+                if result is None:
+                    result = AdapterResult("failed", "validation", "intelligence unavailable: " + type(_e).__name__ + ": " + str(_e)[:150])
+        adapter = self.adapters.get(task["adapter"])
         try:
-            if adapter is None:
+            if result is not None:
+                pass
+            elif adapter is None:
                 result = AdapterResult("failed", "unsupported", "no adapter: " + str(task["adapter"]))
             else:
                 result = adapter.execute(ctx)
         except Exception as e:
             result = AdapterResult("failed", "worker_crash", type(e).__name__ + ": " + str(e))
+        if intel_res_id and intel_mod is not None:
+            try:
+                intel_mod.budget_settle(intel_base, intel_res_id,
+                                        (result.usage or {}).get("cost_usd") if result else None)
+            except Exception:
+                try:
+                    intel_mod.budget_release(intel_base, intel_res_id)
+                except Exception:
+                    pass
         with self.condition:
             self.attempt_events.pop(tid, None)
             cur = self.store.state["tasks"][tid]["status"]
