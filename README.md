@@ -52,6 +52,15 @@ today.
   tools/forge-install rollback
   tools/forge-install uninstall
 
+Bounded repository context (offline indexing, budgeted packs, task memory):
+
+  forge-context refresh --root .
+  forge-context query "Store total" --root .
+  forge-context pack --root . --task t1 --objective "..." --q "..."
+  forge-context doctor --root .
+
+See docs/context.md. Context text is untrusted data, never authorization.
+
 The installer never modifies your opencode.json, credentials, or unrelated
 files; every overwrite is backed up under .forge/backups/ first. After
 installation, add your own provider/model configuration as usual and select
