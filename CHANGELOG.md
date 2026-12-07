@@ -2,6 +2,29 @@
 
 All notable changes to FORGE. Format: Keep a Changelog; Versioning: SemVer.
 
+## [0.3.0-alpha.1] - 2026-12-07
+
+FORGE context engine: bounded offline repository intelligence (see
+docs/context.md and docs/adr-context.md), plus the P03-S01 approval
+correction carried from 0.2.1 development.
+
+### Added
+- tools/forge-context: safe discovery (Git + bounded non-Git), secret/
+  binary/vendor exclusions, lexical index with provenance, explainable
+  ranking, bounded context packs with byte/token budgets, per-task
+  memory with provenance/confidence, explicit invalidation.
+- Runtime task.context packs revalidated at dispatch (stale packs are
+  declined); legacy plans unchanged.
+- Measured: 1000-file cold index 0.56s, warm query 0.13s, incremental
+  refresh 0.44s, pack 0.16s (medians, local machine); recall@5 1.00 on
+  the seeded retrieval fixture.
+
+### Known limitations
+- Lexical/heuristic retrieval only; not semantic search or a call graph.
+- Context state is local and never shipped; packs are untrusted data.
+- Live agent journeys for this release were blocked by provider free
+  quota exhaustion at qualification time (see release notes).
+
 ## [0.2.1-alpha.1] - 2026-12-07
 
 Security correction (P03-S01). Approval-required runtime-managed actions

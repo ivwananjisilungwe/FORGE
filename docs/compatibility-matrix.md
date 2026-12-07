@@ -23,6 +23,8 @@ unstable/dev), UNSUPPORTED (shown not to work for the stated purpose).
 | Provider/model config (providerID/modelID, per-agent model:) | VERIFIED supported, intentionally unused | Distributable agents omit model pins; users keep own providers |
 | Direct OpenCode DB schema dependence | UNSUPPORTED (by design) | forge-doctor never reads the DB; avoids schema coupling |
 
+| forge-context (P04) | VERIFIED (Linux) | Offline lexical index/packs; stdlib only; no provider calls |
+
 Detection: tools/forge-doctor implements this matrix at runtime
 (binaries, versions, config/data dirs, counts, warnings). Rune-specific
 paths are detected when present but nothing in the distributable package
