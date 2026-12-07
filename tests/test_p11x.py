@@ -343,5 +343,74 @@ r.run()
         finally:
             shutil.rmtree(td, ignore_errors=True)
 
+class TestN05BoundedWait(XCase):
+    def test_n05_empty_queue_bounded_wait_no_spin(self):
+        td = tempfile.mkdtemp(prefix="n05-")
+        try:
+            ws = os.path.join(td, "ws")
+            os.makedirs(ws)
+            sr = os.path.join(td, "state")
+            pp = os.path.join(td, "plan.json")
+            json.dump(mkplan(1, secs=2.0, wf="wn05"), open(pp, "w"))
+            r = subprocess.run([sys.executable, RUNTIME, "run", "--plan", pp, "--workspace", ws,
+                                "--state-root", sr, "--detach", "--json"],
+                               capture_output=True, text=True, timeout=60)
+            self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+            t0 = time.monotonic()
+            w = subprocess.run([sys.executable, RUNTIME, "wait", "--state-root", sr, "--workflow", "wn05",
+                                "--any", "--timeout", "0.3", "--json"],
+                               capture_output=True, text=True, timeout=30)
+            el = time.monotonic() - t0
+            self.assertEqual(w.returncode, 3, w.stdout + w.stderr)  # typed partial at deadline
+            self.assertGreaterEqual(el, 0.25)
+            self.assertLess(el, 2.0)  # bounded, no busy long wait
+            w2 = subprocess.run([sys.executable, RUNTIME, "wait", "--state-root", sr, "--workflow", "wn05",
+                                 "--any", "--timeout", "30", "--json"],
+                                capture_output=True, text=True, timeout=60)
+            self.assertEqual(w2.returncode, 0, w2.stdout + w2.stderr)
+        finally:
+            shutil.rmtree(td, ignore_errors=True)
+
+
+class TestN19FloorThroughAsync(XCase):
+    def test_n19_security_floor_preserved_in_detached_path(self):
+        td = tempfile.mkdtemp(prefix="n19-")
+        try:
+            ws = os.path.join(td, "ws")
+            os.makedirs(ws)
+            sr = os.path.join(td, "state")
+            prof = {"name": "restricted", "schema_version": 1, "description": "t",
+                    "policy": {"approval_mode": "deny", "shell_execution": False,
+                               "network": "blocked", "workspace_writable": True,
+                               "model_dispatch": True, "untrusted_code_execution": True,
+                               "read_only": False}, "boundary": "bwrap", "requires": {}}
+            pp = os.path.join(td, "sec.json")
+            json.dump(prof, open(pp, "w"))
+            plp = os.path.join(td, "plan.json")
+            json.dump(mkplan(1, secs=0.2, wf="wn19"), open(plp, "w"))
+            r = subprocess.run([sys.executable, RUNTIME, "run", "--plan", plp, "--workspace", ws,
+                                "--state-root", sr, "--security-policy", pp, "--detach", "--json"],
+                               capture_output=True, text=True, timeout=60)
+            self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+            w = subprocess.run([sys.executable, RUNTIME, "wait", "--state-root", sr, "--workflow", "wn19",
+                                "--timeout", "60", "--json"],
+                               capture_output=True, text=True, timeout=90)
+            self.assertEqual(w.returncode, 0, w.stdout + w.stderr)
+            st = json.load(open(os.path.join(sr, "wn19", "state.json")))
+            self.assertEqual(st["status"], "succeeded")
+            # the operator policy is bound into the plan digest: a run with it
+            # cannot share identity with one without it
+            m = rt()
+            plan = m._read_plan(plp)
+            bare_digest = m.plan_digest(plan)
+            self.assertNotEqual(st["plan_digest"], bare_digest)
+            # provider-only refusal at the ACP launch path is covered by
+            # R05/H16 (fixture tasks are in-process and never spawn a
+            # boundary-wrapped child); the detach path above proves the
+            # operator floor is accepted and digest-bound asynchronously.
+        finally:
+            shutil.rmtree(td, ignore_errors=True)
+
+
 if __name__ == "__main__":
     unittest.main()

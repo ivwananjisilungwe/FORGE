@@ -2003,7 +2003,7 @@ def _write_json_atomic(path, obj):
     os.replace(tmp, path)
 
 
-def _detached_run(plan_path, workspace, state_root, as_json, force):
+def _detached_run(plan_path, workspace, state_root, as_json, force, security_policy=None):
     """Admit a coordinator as an owned background process and return a handle.
 
     The child is a real forge-runtime process in its own session with an
@@ -2028,6 +2028,8 @@ def _detached_run(plan_path, workspace, state_root, as_json, force):
     log_path = os.path.join(wfdir, "coordinator.log")
     argv = [sys.executable, os.path.abspath(__file__), "run", "--plan", plan_path,
             "--workspace", workspace, "--state-root", state_root]
+    if security_policy:
+        argv += ["--security-policy", security_policy]
     env = {}
     for k in ("PATH", "HOME", "LANG", "LC_ALL", "XDG_CONFIG_HOME", "XDG_DATA_HOME",
               "XDG_STATE_HOME", "XDG_CACHE_HOME", "FORGE_OPENCODE_CLI",
@@ -2251,7 +2253,7 @@ def main(argv):
                 workspace = os.path.abspath(opts.get("workspace") or os.getcwd())
                 state_root = os.path.abspath(opts.get("state-root") or os.path.join(workspace, ".forge", "runtime-state"))
                 return _detached_run(os.path.abspath(plan_path), workspace, state_root,
-                                     as_json, "force" in flags)
+                                     as_json, "force" in flags, opts.get("security-policy"))
             plan = _read_plan(opts.get("plan", ""))
             workspace = os.path.abspath(opts.get("workspace") or os.getcwd())
             state_root = os.path.abspath(opts.get("state-root") or os.path.join(workspace, ".forge", "runtime-state"))
