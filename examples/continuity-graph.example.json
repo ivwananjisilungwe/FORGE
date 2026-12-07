@@ -1,0 +1,44 @@
+{
+  "schema_version": 1,
+  "graph_id": "release-continuity-example",
+  "nodes": [
+    {
+      "id": "impl",
+      "kind": "implementation",
+      "state": "completed"
+    },
+    {
+      "id": "offline-verify",
+      "kind": "offline_verification",
+      "depends_on": [
+        "impl"
+      ],
+      "state": "ready"
+    },
+    {
+      "id": "live-verify",
+      "kind": "live_verification",
+      "depends_on": [
+        "offline-verify"
+      ],
+      "state": "blocked_external",
+      "blocker": {
+        "category": "external",
+        "retry_at": "2026-12-08T00:00:00Z",
+        "action_needed": "provider quota reset"
+      }
+    },
+    {
+      "id": "publish",
+      "kind": "publication",
+      "depends_on": [
+        "live-verify"
+      ],
+      "state": "blocked_dependency",
+      "blocker": {
+        "category": "dependency",
+        "action_needed": "live verification must complete first"
+      }
+    }
+  ]
+}

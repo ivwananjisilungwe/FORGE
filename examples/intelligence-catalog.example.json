@@ -1,0 +1,67 @@
+{
+  "schema_version": 1,
+  "routes": [
+    {
+      "id": "example-free-a",
+      "provider": "example-provider",
+      "model": "example/model-a:free",
+      "pool": "example-free-pool",
+      "billing": {
+        "class": "free",
+        "evidence": "operator-verified zero-cost tier, recheck expiry"
+      },
+      "authorization": {
+        "status": "authorized",
+        "scope": "*"
+      },
+      "capabilities": {
+        "context_tokens": 128000,
+        "tools": true,
+        "structured": false,
+        "modalities": [
+          "text"
+        ]
+      },
+      "limits": {
+        "max_cost_usd_per_task": 0
+      },
+      "provenance": {
+        "source": "operator",
+        "ts": "example"
+      }
+    },
+    {
+      "id": "example-paid-b",
+      "provider": "example-provider",
+      "model": "example/model-b",
+      "pool": "example-paid-pool",
+      "billing": {
+        "class": "paid",
+        "evidence": "operator price sheet reviewed"
+      },
+      "authorization": {
+        "status": "authorized",
+        "scope": [
+          "implementation",
+          "debugging"
+        ]
+      },
+      "capabilities": {
+        "context_tokens": 200000,
+        "tools": true,
+        "structured": true,
+        "modalities": [
+          "text",
+          "image"
+        ]
+      },
+      "limits": {
+        "max_cost_usd_per_task": 0.05
+      },
+      "provenance": {
+        "source": "operator",
+        "ts": "example"
+      }
+    }
+  ]
+}
