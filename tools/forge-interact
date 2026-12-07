@@ -1,0 +1,760 @@
+#!/usr/bin/env python3
+"""forge-interact - bounded terminal projection of FORGE engine state.
+
+Read-mostly: status/events/watch/inspect/summary/doctor render one
+normalized projection of runtime checkpoints, intelligence health and
+continuity graphs, and verification evidence. No model calls, no
+scheduler, no approval channel. Scoped cancel/resume delegate to the
+existing forge-runtime CLI with exact workflow identity checks.
+
+Exit codes: 0 ok, 1 not found / no eligible state, 2 usage,
+3 corrupt/stale state, 4 lock/lease conflict, 5 control refused.
+"""
+import fcntl
+import json
+import os
+import re
+import shutil
+import signal
+import subprocess
+import sys
+import time
+from datetime import datetime, timezone
+
+SCHEMA_VERSION = 1
+MAX_TAIL_DEFAULT = 200
+MAX_READ_BYTES = 4194304
+MAX_FIELD_CHARS = 200
+ANSI_RE = re.compile(r"\x1b\[[0-9;]*[A-Za-z]|\x1b\][^\x07]*(?:\x07|\x1b\\)|\x1b[^[]")
+SECRET_PATTERNS = [
+    re.compile(r"-----BEGIN [A-Z ]*PRIVATE KEY-----"),
+    re.compile(r"\bAKIA[0-9A-Z]{16}\b"),
+    re.compile(r"\b" + "g" + r"hp_[A-Za-z0-9]{20,}\b"),
+    re.compile(r"\b" + "github" + r"_pat_[A-Za-z0-9_]{20,}\b"),
+    re.compile(r"\bsk-[A-Za-z0-9]{20,}\b"),
+]
+STATE_MAP = {
+    "pending": "queued", "ready": "ready", "running": "active",
+    "awaiting_approval": "waiting_operator", "retry_wait": "retry_scheduled",
+    "succeeded": "succeeded", "failed": "failed", "cancelled": "cancelled",
+    "blocked": "blocked", "interrupted": "uncertain", "skipped": "blocked",
+}
+TERMINAL = {"succeeded", "failed", "cancelled", "blocked"}
+KNOWN_CATEGORIES = {"transient_429", "provider_unavailable", "auth",
+                    "permission_declined", "permission_timeout",
+                    "resource_exhausted", "budget_exhausted", "validation",
+                    "test_failure", "timeout", "worker_crash", "unsupported",
+                    "uncertain_side_effect", "unknown"}
+TOKEN_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.\-]{0,127}$")
+
+
+class InteractError(Exception):
+    def __init__(self, message, code=2):
+        super().__init__(message)
+        self.code = code
+
+
+def sanitize(text, root_real=None):
+    if text is None:
+        return None
+    s = str(text)
+    s = ANSI_RE.sub("", s)
+    out = []
+    for ch in s:
+        o = ord(ch)
+        if ch in ("\n", "\t") or o >= 32 and not (0x202A <= o <= 0x202E or 0x2066 <= o <= 0x2069 or o == 0xFEFF):
+            out.append(ch)
+    s = "".join(out)
+    for pat in SECRET_PATTERNS:
+        s = pat.sub("***REDACTED***", s)
+    if root_real:
+        s = s.replace(root_real, "<root>")
+    if len(s) > MAX_FIELD_CHARS:
+        s = s[:MAX_FIELD_CHARS] + "..."
+    return s
+
+
+def _token(value):
+    if not isinstance(value, str):
+        return None
+    s = sanitize(value)
+    return s if TOKEN_RE.match(s) else None
+
+
+def _category(value):
+    """Allowlisted failure category; free text never rendered."""
+    if not value:
+        return None
+    return value if value in KNOWN_CATEGORIES else "other"
+
+
+def _num(value):
+    return value if isinstance(value, (int, float)) and not isinstance(value, bool) else None
+
+
+def _parse_iso_ts(value):
+    if not isinstance(value, str):
+        return None
+    s = value.strip()
+    if s.endswith("Z"):
+        s = s[:-1] + "+00:00"
+    try:
+        dt = datetime.fromisoformat(s)
+    except ValueError:
+        return None
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=timezone.utc)
+    return dt.timestamp()
+
+
+def _load_json(path):
+    with open(path, encoding="utf-8") as fh:
+        return json.load(fh)
+
+
+def runtime_state_root(root_real, state_root=None):
+    if state_root:
+        return os.path.abspath(state_root)
+    return os.path.join(root_real, ".forge", "runtime-state")
+
+
+def verify_state_dir(root_real):
+    xdg = os.environ.get("XDG_STATE_HOME")
+    base = os.path.join(xdg, "forge-verify") if xdg else os.path.join(
+        os.path.expanduser("~"), ".local", "state", "forge-verify")
+    pid = _project_id(root_real)
+    return os.path.join(base, pid)
+
+
+def _project_id(root):
+    import hashlib
+    return hashlib.sha256(os.path.realpath(root).encode("utf-8")).hexdigest()[:16]
+
+
+def intelligence_base(state_root=None):
+    if state_root:
+        return os.path.abspath(state_root)
+    xdg = os.environ.get("XDG_STATE_HOME")
+    if xdg:
+        return os.path.join(xdg, "forge-intelligence")
+    return os.path.join(os.path.expanduser("~"), ".local", "state", "forge-intelligence")
+
+
+def coordinator_status(workflow_dir):
+    """active | idle | unknown from lock file probe (non-mutating)."""
+    lock_path = os.path.join(workflow_dir, "coordinator.lock")
+    if not os.path.isfile(lock_path):
+        return "unknown"
+    try:
+        fh = open(lock_path, "a+")
+    except OSError:
+        return "unknown"
+    try:
+        try:
+            fcntl.flock(fh.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError:
+            return "active"
+        fcntl.flock(fh.fileno(), fcntl.LOCK_UN)
+        return "idle"
+    finally:
+        fh.close()
+
+
+def list_workflows(state_root):
+    out = []
+    if not os.path.isdir(state_root):
+        return out
+    for name in sorted(os.listdir(state_root)):
+        wdir = os.path.join(state_root, name)
+        spath = os.path.join(wdir, "state.json")
+        if os.path.isdir(wdir) and os.path.isfile(spath):
+            out.append((name, wdir, spath))
+    return out
+
+
+def project_workflow(wdir, spath, root_real):
+    try:
+        st = _load_json(spath)
+    except Exception as e:
+        return {"workflow_id": _token(os.path.basename(wdir)) or "unknown", "state": "corrupt",
+                "error": type(e).__name__, "tasks": {}, "counts": {}}
+    tasks = {}
+    counts = {}
+    for tid, t in (st.get("tasks") or {}).items():
+        raw = t.get("status", "pending")
+        mapped = STATE_MAP.get(raw, "unknown")
+        counts[mapped] = counts.get(mapped, 0) + 1
+        attempts = t.get("attempts") or []
+        last = attempts[-1] if attempts else {}
+        safe_tid = _token(tid) or "task"
+        base_tid = safe_tid
+        suffix = 2
+        while safe_tid in tasks:
+            safe_tid = "%s-%d" % (base_tid, suffix)
+            suffix += 1
+        vid = last.get("verify_attempt_id")
+        rid = last.get("route_id")
+        tasks[safe_tid] = {"state": mapped,
+                      "raw_state": _token(raw) if isinstance(raw, str) else "pending",
+                      "attempts": len(attempts),
+                      "category": _category(t.get("last_category")),
+                      "verify_attempt_id": _token(vid) if isinstance(vid, str) else None,
+                      "route_id": _token(rid) if isinstance(rid, str) else None}
+    try:
+        age = max(0, int(time.time() - os.path.getmtime(spath)))
+    except OSError:
+        age = None
+    raw_usage = st.get("usage") if isinstance(st.get("usage"), dict) else {}
+    usage = {"input_tokens": _num(raw_usage.get("input_tokens")),
+             "output_tokens": _num(raw_usage.get("output_tokens")),
+             "cost_usd": _num(raw_usage.get("cost_usd")),
+             "tokens_unknown": bool(raw_usage.get("tokens_unknown")),
+             "cost_unknown": bool(raw_usage.get("cost_unknown"))}
+    strat = st.get("strategy") if isinstance(st.get("strategy"), dict) else {}
+    wid = _token(st.get("workflow_id")) if isinstance(st.get("workflow_id"), str) else None
+    return {"workflow_id": wid or _token(os.path.basename(wdir)) or "unknown",
+            "state": _token(st.get("status")) if isinstance(st.get("status"), str) else "unknown",
+            "strategy": _token(strat.get("strategy")),
+            "rationale": _token(strat.get("rationale")),
+            "tasks": tasks, "counts": counts,
+            "usage": usage, "peak_active_workers": _num(st.get("peak_active_workers")),
+            "checkpoint_age_s": age,
+            "coordinator": coordinator_status(wdir)}
+
+
+def verify_annotation(root_real, workflow_tasks):
+    """Latest verify bundle verdict summary for annotation (read-only)."""
+    vdir = verify_state_dir(root_real)
+    if not os.path.isdir(vdir):
+        return {}
+    out = {}
+    for plan_id in sorted(os.listdir(vdir)):
+        safe_pid = _token(plan_id) or "plan"
+        pdir = os.path.join(vdir, plan_id)
+        latest_p = os.path.join(pdir, "latest.json")
+        if not os.path.isfile(latest_p):
+            continue
+        try:
+            latest = _load_json(latest_p)
+            bundle = _load_json(os.path.join(pdir, latest["attempt_id"], "evidence.json"))
+        except Exception:
+            out[safe_pid] = "corrupt"
+            continue
+        reqs = bundle.get("requirements", {})
+        if reqs and all(v.get("verdict") == "pass" for v in reqs.values()):
+            out[safe_pid] = "pass"
+        elif any(v.get("verdict") == "fail" for v in reqs.values()):
+            out[safe_pid] = "fail"
+        else:
+            out[safe_pid] = "blocked"
+    return out
+
+
+def normalize_event(raw, source, workflow_id, seq):
+    ev = raw if isinstance(raw, dict) else {}
+    etype = ev.get("event", "unknown")
+    state = None
+    if etype == "transition":
+        state = STATE_MAP.get(ev.get("to", ""), ev.get("to"))
+    elif etype == "workflow_created":
+        state = "queued"
+    elif etype == "workflow_finished":
+        state = ev.get("final_status")
+    elif etype == "cancel_requested":
+        state = "cancelling"
+    elif etype == "resource_pause":
+        state = "waiting_resource"
+    elif etype == "route_selected":
+        state = "active"
+    elif etype == "context_attached":
+        state = "active"
+    elif etype in ("context_declined", "verify_declined_optional"):
+        state = "blocked"
+    return {"schema_version": SCHEMA_VERSION, "seq": seq,
+            "ts": sanitize(ev.get("ts")) if isinstance(ev.get("ts"), str) else None,
+            "source": source,
+            "workflow_id": _token(ev.get("workflow_id")) if isinstance(ev.get("workflow_id"), str) else _token(workflow_id),
+            "task_id": _token(ev.get("task_id")) if isinstance(ev.get("task_id"), str) else None,
+            "attempt": ev.get("attempt") if isinstance(ev.get("attempt"), int) and not isinstance(ev.get("attempt"), bool) else None,
+            "type": etype, "state": state,
+            "reason": _category(ev.get("category")) or "",
+            "active_workers": _num(ev.get("active_workers"))}
+
+
+class EventTail:
+    """Incremental bounded tail over one events.jsonl with rotation gaps."""
+
+    def __init__(self, path):
+        self.path = path
+        self.offset = 0
+        self.seq = 0
+        self._partial = b""
+        self.generation = 0
+
+    def poll(self):
+        events = []
+        try:
+            size = os.path.getsize(self.path)
+        except OSError:
+            return events
+        if size < self.offset:
+            self.generation += 1
+            events.append({"type": "gap", "reason": "rotated/truncated",
+                           "seq": self.seq, "source": "interact", "state": "unknown"})
+            self.offset = 0
+            self._partial = b""
+        if size == self.offset:
+            return events
+        read_len = min(size - self.offset, MAX_READ_BYTES)
+        with open(self.path, "rb") as fh:
+            fh.seek(self.offset)
+            chunk = fh.read(read_len)
+        self.offset += len(chunk)
+        data = self._partial + chunk
+        lines = data.split(b"\n")
+        if data.endswith(b"\n"):
+            self._partial = b""
+            complete = lines[:-1]
+        else:
+            self._partial = lines[-1]
+            complete = lines[:-1]
+        for raw_line in complete:
+            if not raw_line.strip():
+                continue
+            self.seq += 1
+            try:
+                rec = json.loads(raw_line.decode("utf-8", "replace"))
+            except ValueError:
+                events.append({"type": "corrupt_line", "seq": self.seq,
+                               "source": "interact", "state": "unknown",
+                               "reason": "unparsable event line"})
+                continue
+            events.append(("parsed", rec, self.seq))
+        out = []
+        for item in events:
+            if isinstance(item, tuple):
+                out.append(item)
+            else:
+                out.append(item)
+        return out
+
+
+def _width(opts):
+    if opts.get("width"):
+        try:
+            return max(20, min(500, int(opts["width"])))
+        except ValueError:
+            pass
+    env_w = os.environ.get("COLUMNS")
+    if env_w:
+        try:
+            return max(20, min(500, int(env_w)))
+        except ValueError:
+            pass
+    try:
+        return shutil.get_terminal_size().columns
+    except Exception:
+        return 80
+
+
+def _color_enabled(as_json, flags):
+    if as_json or "no-color" in flags:
+        return False
+    if os.environ.get("NO_COLOR"):
+        return False
+    return sys.stdout.isatty()
+
+
+def _paint(word, enabled):
+    if not enabled:
+        return word
+    colors = {"pass": "32", "passed": "32", "succeeded": "32", "fail": "31",
+              "failed": "31", "blocked": "33", "active": "36", "running": "36",
+              "corrupt": "31", "stale": "33"}
+    code = colors.get(word)
+    if not code:
+        return word
+    return "\x1b[" + code + "m" + word + "\x1b[0m"
+
+
+
+
+def _emit(obj, as_json, text):
+    if as_json:
+        print(json.dumps(obj, indent=2, sort_keys=True))
+    else:
+        print(text)
+
+
+def _render_status(proj, verify_ann, width, color):
+    lines = []
+    wid = proj.get("workflow_id", "?")
+    head = "workflow %s state=%s strategy=%s coordinator=%s age=%ss" % (
+        wid, proj.get("state"), proj.get("strategy"), proj.get("coordinator"),
+        proj.get("checkpoint_age_s"))
+    lines.append(head[:width])
+    if proj.get("error"):
+        lines.append("  CORRUPT state.json (" + str(proj["error"]) + ")")
+        return lines
+    counts = proj.get("counts") or {}
+    lines.append("  tasks: " + ", ".join("%s=%d" % (k, counts[k]) for k in sorted(counts))[:width])
+    for tid in sorted(proj.get("tasks", {})):
+        t = proj["tasks"][tid]
+        word = _paint(str(t["state"]), color)
+        extra = ""
+        if t.get("category"):
+            extra += " [" + str(t["category"]) + "]"
+        if t.get("route_id"):
+            extra += " route=" + str(t["route_id"])
+        if t.get("verify_attempt_id"):
+            extra += " verify=" + str(t["verify_attempt_id"])[:8]
+        line = "  %-24s %s%s" % (tid[:24], word, extra)
+        lines.append(line[:width])
+    if verify_ann:
+        lines.append("  verify: " + ", ".join("%s=%s" % (k, _paint(str(v), color))
+                                            for k, v in sorted(verify_ann.items()))[:width])
+    usage = proj.get("usage") or {}
+    if usage:
+        lines.append(("  usage in=%s out=%s cost=%s peak=%s" % (
+            usage.get("input_tokens"), usage.get("output_tokens"),
+            usage.get("cost_usd"), proj.get("peak_active_workers")))[:width])
+    return lines
+
+
+def _render_event(ev, width, color):
+    st = ev.get("state") or ev.get("type") or "?"
+    line = "%s [%s] %s/%s %s %s" % (
+        ev.get("ts") or "?", _paint(str(st), color),
+        ev.get("source", "?"), ev.get("workflow_id", "?"),
+        ev.get("task_id") or "-", ev.get("reason") or "")
+    return line[:width]
+
+
+def _terminal(proj):
+    return proj.get("state") in ("succeeded", "failed", "blocked", "cancelled")
+
+
+def main(argv):
+    if not argv or argv[0] in ("-h", "--help", "help"):
+        print(__doc__)
+        return 0 if argv else 2
+    if argv[0] == "--version":
+        ver = "0.4.0-alpha.2"
+        here = os.path.dirname(os.path.abspath(__file__))
+        for cand in (os.path.join(os.path.dirname(here), "VERSION"),
+                     os.path.join(here, "VERSION")):
+            try:
+                with open(cand, encoding="utf-8") as fh:
+                    ver = fh.read().strip()
+                break
+            except OSError:
+                continue
+        print("forge-interact " + ver)
+        return 0
+    cmd = argv[0]
+    opts = {}
+    flags = set()
+    rest = []
+    BOOL_FLAGS = {"json", "no-color", "follow", "force"}
+    i = 1
+    while i < len(argv):
+        a = argv[i]
+        if a.startswith("--") and "=" not in a and a[2:] not in BOOL_FLAGS \
+                and i + 1 < len(argv) and not argv[i + 1].startswith("--"):
+            opts[a[2:]] = argv[i + 1]
+            i += 2
+        elif a.startswith("--"):
+            if "=" in a:
+                k, v = a[2:].split("=", 1)
+                opts[k] = v
+            else:
+                flags.add(a[2:])
+            i += 1
+        else:
+            rest.append(a)
+            i += 1
+    as_json = "json" in flags
+    color = _color_enabled(as_json, flags)
+    width = _width(opts)
+    root = os.path.abspath(opts.get("root") or os.getcwd())
+    root_real = os.path.realpath(root)
+    def _int_opt(name, default):
+        try:
+            return int(opts.get(name, default))
+        except ValueError:
+            raise InteractError("--" + name + " must be an integer")
+    try:
+        if cmd == "doctor":
+            here = os.path.dirname(os.path.abspath(__file__))
+            tools = {}
+            for name in ("forge-runtime", "forge-context", "forge-intelligence", "forge-verify", "forge-interact"):
+                p = os.path.join(here, name)
+                ver = None
+                if os.path.isfile(p):
+                    try:
+                        r = subprocess.run([p, "--version"], capture_output=True, text=True, timeout=10)
+                        ver = (r.stdout or "").strip() or None
+                    except Exception:
+                        ver = None
+                tools[name] = {"present": os.path.isfile(p), "version": ver}
+            sroot = runtime_state_root(root_real, opts.get("state-root"))
+            out = {"tool": "forge-interact", "schema_version": SCHEMA_VERSION,
+                   "tools": tools, "runtime_state_root": sroot,
+                   "workflows": len(list_workflows(sroot))}
+            if as_json:
+                print(json.dumps(out, indent=2, sort_keys=True))
+            else:
+                print("forge-interact doctor")
+                for name, info in tools.items():
+                    print("  %s: present=%s version=%s" % (name, info["present"], info["version"]))
+                print("  workflows found: %d (root %s)" % (out["workflows"], sroot))
+            return 0
+        if cmd == "status":
+            sroot = runtime_state_root(root_real, opts.get("state-root"))
+            ann = verify_annotation(root_real, {})
+            projs = []
+            only = opts.get("workflow")
+            for wid, wdir, spath in list_workflows(sroot):
+                if only and wid != only:
+                    continue
+                projs.append(project_workflow(wdir, spath, root_real))
+            if only and not projs:
+                raise InteractError("workflow not found: " + only, code=1)
+            if as_json:
+                print(json.dumps({"workflows": projs, "verify": ann}, indent=2, sort_keys=True))
+            else:
+                if not projs:
+                    print("no workflows found under " + sanitize(sroot, root_real))
+                for p in projs:
+                    for line in _render_status(p, ann, width, color):
+                        print(line)
+            return 0
+        if cmd == "summary":
+            sroot = runtime_state_root(root_real, opts.get("state-root"))
+            projs = [project_workflow(wd, sp, root_real) for _w, wd, sp in list_workflows(sroot)]
+            agg = {}
+            for p in projs:
+                for k, v in (p.get("counts") or {}).items():
+                    agg[k] = agg.get(k, 0) + v
+            intel_base = intelligence_base(opts.get("intel-state"))
+            health = {}
+            hpath = os.path.join(intel_base, "health.json")
+            if os.path.isfile(hpath):
+                try:
+                    health = json.load(open(hpath, encoding="utf-8"))
+                except Exception:
+                    health = {"_corrupt": True}
+            graphs = {}
+            gdir = os.path.join(intel_base, "graphs")
+            if os.path.isdir(gdir):
+                for gf in sorted(os.listdir(gdir)):
+                    if gf.endswith(".json"):
+                        try:
+                            g = json.load(open(os.path.join(gdir, gf), encoding="utf-8"))
+                            gid = _token(g.get("graph_id")) if isinstance(g.get("graph_id"), str) else None
+                            graphs[gid or _token(gf[:-5]) or "graph"] = {
+                                "nodes": len(g.get("nodes", [])),
+                                "publication_ready": [_token(n.get("id")) for n in g.get("nodes", [])
+                                                      if isinstance(n, dict) and n.get("kind") == "publication"
+                                                      and n.get("state") == "ready"
+                                                      and _token(n.get("id"))]}
+                        except Exception:
+                            graphs[gf] = {"corrupt": True}
+            now_opt = opts.get("now") or os.environ.get("FORGE_INTERACT_NOW")
+            if now_opt:
+                now_ts = _parse_iso_ts(now_opt)
+                if now_ts is None:
+                    raise InteractError("--now/FORGE_INTERACT_NOW must be ISO-8601 time")
+            else:
+                now_ts = time.time()
+            pools = {}
+            for pid, pool in sorted((health.get("pools") or {}).items()):
+                if not isinstance(pool, dict):
+                    continue
+                safe_pid = _token(pid) or "pool-%d" % len(pools)
+                retry_at = pool.get("retry_at")
+                stored_state = _token(pool.get("state")) or "unknown"
+                retry_ts = _parse_iso_ts(retry_at)
+                effective = stored_state
+                if stored_state in ("open", "cooldown") and retry_ts is not None and now_ts >= retry_ts:
+                    effective = "half_open"
+                pools[safe_pid] = {
+                    "state": stored_state, "effective_state": effective,
+                    "retry_at": sanitize(retry_at) if isinstance(retry_at, str) else None,
+                    "consecutive_failures": _num(pool.get("consecutive_failures")),
+                    "last_category": _category(pool.get("last_category"))}
+            out = {"workflows": len(projs), "task_counts": agg,
+                   "health_corrupt": health.get("_corrupt") is True,
+                   "pools": pools, "graphs": graphs,
+                   "verify": verify_annotation(root_real, {})}
+            if as_json:
+                print(json.dumps(out, indent=2, sort_keys=True))
+            else:
+                print("workflows=%d tasks=%s" % (len(projs), json.dumps(agg, sort_keys=True)))
+                for pid, pool in sorted(out["pools"].items()):
+                    print("  pool %s: state=%s effective=%s retry_at=%s" % (pid, pool.get("state"), pool.get("effective_state"), pool.get("retry_at")))
+                for gid, g in sorted(graphs.items()):
+                    print("  graph %s: nodes=%s publication_ready=%s" % (
+                        gid, g.get("nodes"), ",".join(g.get("publication_ready", [])) or "none"))
+            return 0
+        if cmd in ("events", "watch"):
+            sroot = runtime_state_root(root_real, opts.get("state-root"))
+            only = opts.get("workflow")
+            tail_n = _int_opt("tail", MAX_TAIL_DEFAULT)
+            if not (1 <= tail_n <= 5000):
+                raise InteractError("--tail must be in [1, 5000]")
+            follow = "follow" in flags or cmd == "watch"
+            max_seconds = _int_opt("max-seconds", 0)
+            targets = []
+            for wid, wdir, spath in list_workflows(sroot):
+                if only and wid != only:
+                    continue
+                evp = os.path.join(wdir, "events.jsonl")
+                if os.path.isfile(evp):
+                    targets.append((wid, evp, wdir))
+            if only and not targets:
+                raise InteractError("workflow/events not found: " + only, code=1)
+            if not targets and not follow:
+                raise InteractError("no workflow events found", code=1)
+            tails = {wid: EventTail(evp) for wid, evp, _wd in targets}
+            buffers = {wid: [] for wid, _e, _w in targets}
+            def collect(first=False):
+                fresh = []
+                for wid, evp, _wd in targets:
+                    for item in tails[wid].poll():
+                        if isinstance(item, tuple):
+                            _tag, rec, seq_no = item
+                            ev = normalize_event(rec, "runtime", wid, seq_no)
+                            if first:
+                                buffers[wid].append(ev)
+                            fresh.append(ev)
+                        else:
+                            if first:
+                                prev_ts = ""
+                                for _e in reversed(buffers[wid]):
+                                    if _e.get("ts"):
+                                        prev_ts = _e["ts"]
+                                        break
+                                item = dict(item)
+                                item["_wsort"] = prev_ts
+                                buffers[wid].append(item)
+                            fresh.append(item)
+                return fresh
+            first = collect(first=True)
+            shown = []
+            for wid in buffers:
+                shown.extend(buffers[wid][-tail_n:])
+            shown.sort(key=lambda e: (e.get("ts") or e.get("_wsort") or "", e.get("seq") or 0))
+            for _e in shown:
+                _e.pop("_wsort", None)
+            if as_json:
+                for ev in shown:
+                    print(json.dumps(ev, sort_keys=True))
+            else:
+                for ev in shown:
+                    print(_render_event(ev, width, color))
+            if not follow:
+                return 0
+            deadline = time.monotonic() + max_seconds if max_seconds > 0 else None
+            seen_terminal = False
+            try:
+                while True:
+                    if deadline is not None and time.monotonic() > deadline:
+                        break
+                    time.sleep(0.25)
+                    fresh = collect()
+                    for ev in fresh:
+                        if as_json:
+                            print(json.dumps(ev, sort_keys=True), flush=True)
+                        else:
+                            print(_render_event(ev, width, color), flush=True)
+                    # terminal check on any targeted workflow
+                    done_all = True
+                    for _wid2, _evp2, wdir in targets:
+                        try:
+                            st = _load_json(os.path.join(wdir, "state.json"))
+                        except Exception:
+                            done_all = False
+                            continue
+                        if st.get("status") not in ("succeeded", "failed", "blocked", "cancelled"):
+                            done_all = False
+                    if done_all and targets:
+                        seen_terminal = True
+                        break
+            except KeyboardInterrupt:
+                print("\nwatch interrupted", file=sys.stderr)
+                return 0
+            except BrokenPipeError:
+                return 0
+            return 0
+        if cmd == "inspect":
+            wid = opts.get("workflow") or (rest[0] if rest else "")
+            if not wid:
+                raise InteractError("--workflow ID required")
+            sroot = runtime_state_root(root_real, opts.get("state-root"))
+            match = [(w, d, s) for w, d, s in list_workflows(sroot) if w == wid]
+            if not match:
+                raise InteractError("workflow not found: " + wid, code=1)
+            _w, wdir, spath = match[0]
+            proj = project_workflow(wdir, spath, root_real)
+            ann = verify_annotation(root_real, {})
+            if as_json:
+                print(json.dumps(proj, indent=2, sort_keys=True))
+            else:
+                for line in _render_status(proj, ann, width, color):
+                    print(line)
+                evp = os.path.join(wdir, "events.jsonl")
+                if os.path.isfile(evp):
+                    tail = EventTail(evp)
+                    items = tail.poll()
+                    parsed = [normalize_event(rec, "runtime", wid, seq_no)
+                              for tag, rec, seq_no in [i for i in items if isinstance(i, tuple)]]
+                    print("recent events:")
+                    for ev in parsed[-10:]:
+                        print("  " + _render_event(ev, width, color))
+            return 0
+        if cmd in ("cancel", "resume"):
+            wid = opts.get("workflow") or (rest[0] if rest else "")
+            if not wid:
+                raise InteractError("--workflow ID required")
+            sroot = runtime_state_root(root_real, opts.get("state-root"))
+            wdir = os.path.join(sroot, wid)
+            # exact identity: workflow dir must exist under the runtime state root
+            if os.path.realpath(wdir).split(os.sep)[:len(os.path.realpath(sroot).split(os.sep))] != \
+                    os.path.realpath(sroot).split(os.sep) or not os.path.isdir(wdir):
+                raise InteractError("workflow not found under runtime state root: " + wid, code=5)
+            rt = os.path.join(os.path.dirname(os.path.abspath(__file__)), "forge-runtime")
+            if not os.path.isfile(rt):
+                raise InteractError("forge-runtime not found alongside forge-interact", code=5)
+            if cmd == "cancel":
+                args = [rt, "cancel", "--state-root", sroot, "--workflow", wid]
+            else:
+                plan = opts.get("plan", "")
+                if not plan:
+                    raise InteractError("resume requires --plan FILE (delegated to forge-runtime)")
+                args = [rt, "resume", "--plan", plan, "--workspace", root_real,
+                        "--state-root", sroot]
+                if opts.get("confirm-task"):
+                    args += ["--confirm-task", opts["confirm-task"]]
+            r = subprocess.run([sys.executable, rt] + args[1:], capture_output=True, text=True, timeout=900)
+            safe_wid = _token(wid) or "unknown"
+            _emit({"control": cmd, "workflow": safe_wid, "runtime_exit": r.returncode,
+                   "delegated_to": "forge-runtime"}, as_json,
+                  "%s delegated to forge-runtime for workflow %s (runtime exit %d)"
+                  % (cmd, safe_wid, r.returncode))
+            return 0 if r.returncode == 0 else 5
+        print("forge-interact: unknown command: " + cmd, file=sys.stderr)
+        return 2
+    except InteractError as e:
+        print("forge-interact: " + str(e), file=sys.stderr)
+        return e.code
+    except BrokenPipeError:
+        return 0
+    except OSError as e:
+        print("forge-interact: filesystem error: " + str(e)[:200], file=sys.stderr)
+        return 3
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))
+

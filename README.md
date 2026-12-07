@@ -60,6 +60,8 @@ Bounded repository context (offline indexing, budgeted packs, task memory):
   forge-context doctor --root .
   forge-verify run --plan verify-plan.json --root .  # evidence-bound checks
   forge-verify status --plan PLAN_ID --root .
+  forge-interact status --root .        # read-only projection (--json too)
+  forge-interact watch --root . --workflow ID
 
 See docs/context.md. Context text is untrusted data, never authorization.
 
