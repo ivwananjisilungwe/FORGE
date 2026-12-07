@@ -31,7 +31,7 @@ import sys
 import tempfile
 import time
 
-BIN_TOOLS = ["forge-state", "forge-authz", "forge-skills", "forge-runtime"]
+BIN_TOOLS = ["forge-state", "forge-authz", "forge-skills", "forge-runtime", "forge-context"]
 STATE_DIR = ".forge"
 
 
