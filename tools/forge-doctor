@@ -1,0 +1,131 @@
+#!/usr/bin/env python3
+"""forge-doctor - lightweight OpenCode environment detection (stdlib only).
+
+Identifies available OpenCode binaries and versions, configuration/data
+directories, agent/skill/command counts, and a capability matrix graded by
+evidence. It never reads the OpenCode database and never prints credential
+values (configuration is summarised by key/provider/server names only).
+Exit: 0 detection completed, 2 usage error.
+"""
+import glob
+import json
+import os
+import shutil
+import subprocess
+import sys
+
+CAPABILITIES = [
+    {"name": "agent configuration files", "status": "verified", "note": "39 agents registered by live server in P00"},
+    {"name": "subagent delegation", "status": "verified", "note": "runtime agent tool; subagent_depth default 1"},
+    {"name": "skills and commands", "status": "verified", "note": "discovered from config directories"},
+    {"name": "permissions (ordered allow/deny/ask rules)", "status": "verified", "note": "V2 docs + config schema + live agent files"},
+    {"name": "MCP servers", "status": "verified", "note": "mcp.servers configuration present"},
+    {"name": "session/model HTTP API", "status": "verified", "note": "/api/agent /api/model /api/session/current on dev-1403"},
+    {"name": "plugins", "status": "documented-unverified", "note": "Plugin.define/setup documented; no tool-execution hook verified in installed build"},
+    {"name": "SDK (@opencode/client, sessions.create/prompt, AbortSignal)", "status": "documented-unverified", "note": "official SDK docs; not exercised in P00/P01"},
+    {"name": "legacy standalone CLI 1.x for DB/session operations", "status": "unsupported", "note": "fails on V2 database schema (P00 reproduced); version probes only"},
+]
+
+
+def version_of(path):
+    try:
+        r = subprocess.run([path, "--version"], capture_output=True, text=True, timeout=8)
+        out = (r.stdout or r.stderr or "").strip()
+        return out.splitlines()[0][:120] if out else "(no output)"
+    except Exception as e:
+        return "unavailable: " + type(e).__name__
+
+
+def count_md(directory):
+    if not os.path.isdir(directory):
+        return 0
+    total = 0
+    for _dirpath, _dirs, files in os.walk(directory):
+        total += sum(1 for f in files if f.endswith(".md"))
+    return total
+
+
+def config_summary(config_dir):
+    summary = {"path": config_dir, "exists": os.path.isdir(config_dir)}
+    cfg = os.path.join(config_dir, "opencode.json")
+    if os.path.isfile(cfg):
+        try:
+            data = json.load(open(cfg, encoding="utf-8"))
+            summary["config_keys"] = sorted(data.keys())
+            summary["default_agent"] = data.get("default_agent")
+            prov = data.get("providers") or data.get("provider") or {}
+            summary["provider_names"] = sorted(prov.keys()) if isinstance(prov, dict) else []
+            servers = ((data.get("mcp") or {}).get("servers")) or {}
+            summary["mcp_server_names"] = sorted(servers.keys()) if isinstance(servers, dict) else []
+        except Exception as e:
+            summary["config_parse_error"] = type(e).__name__
+    summary["agents_md_count"] = count_md(os.path.join(config_dir, "agents"))
+    summary["commands_md_count"] = count_md(os.path.join(config_dir, "commands"))
+    skills = os.path.join(config_dir, "skills")
+    summary["skills_count"] = sum(1 for d in os.listdir(skills) if os.path.isfile(os.path.join(skills, d, "SKILL.md"))) if os.path.isdir(skills) else 0
+    return summary
+
+
+def detect():
+    home = os.path.expanduser("~")
+    xdg_config = os.environ.get("XDG_CONFIG_HOME") or os.path.join(home, ".config")
+    xdg_data = os.environ.get("XDG_DATA_HOME") or os.path.join(home, ".local", "share")
+    config_dir = os.environ.get("FORGE_DOCTOR_CONFIG_DIR") or os.path.join(xdg_config, "opencode")
+    data_dir = os.environ.get("FORGE_DOCTOR_DATA_DIR") or os.path.join(xdg_data, "opencode")
+    bundled_glob = os.environ.get("FORGE_DOCTOR_BUNDLED_GLOB") or os.path.join(home, ".local", "share", "rune-opencode", "cli", "*", "opencode-cli")
+    binaries = {}
+    for name in ("opencode", "opencode-rune"):
+        p = shutil.which(name)
+        binaries[name] = {"path": p, "version": version_of(p) if p else None}
+    bundled = []
+    for p in sorted(glob.glob(bundled_glob)):
+        bundled.append({"path": p, "version": version_of(p)})
+    warnings = []
+    legacy = binaries["opencode"]["version"] or ""
+    if legacy.startswith("1.") and bundled:
+        warnings.append("legacy standalone CLI (1.x) coexists with bundled V2 server: do not use 1.x CLI for DB/session operations")
+    if not shutil.which("bun"):
+        warnings.append("bun not on PATH (server-provided runtime only; shell tooling must not assume bun)")
+    try:
+        free_gb = shutil.disk_usage(home).free / 1e9
+        if free_gb < 20:
+            warnings.append("low free disk: " + str(round(free_gb, 1)) + " GB")
+    except Exception:
+        pass
+    return {
+        "tool": "forge-doctor/1",
+        "binaries": binaries,
+        "bundled_servers": bundled,
+        "config": config_summary(config_dir),
+        "data_dir": {"path": data_dir, "exists": os.path.isdir(data_dir)},
+        "capabilities": CAPABILITIES,
+        "warnings": warnings,
+    }
+
+
+def main(argv):
+    args = argv[1:]
+    if args not in ([], ["--json"]):
+        print("usage: forge-doctor [--json]", file=sys.stderr)
+        return 2
+    report = detect()
+    if args == ["--json"]:
+        print(json.dumps(report, indent=2))
+    else:
+        print("FORGE doctor - OpenCode environment detection")
+        for name, info in report["binaries"].items():
+            print("binary " + name + ": " + str(info["version"]) + " (" + str(info["path"]) + ")")
+        for b in report["bundled_servers"]:
+            print("bundled server: " + str(b["version"]) + " (" + b["path"] + ")")
+        cfg = report["config"]
+        print("config dir: " + cfg["path"] + " exists=" + str(cfg["exists"]) + " agents=" + str(cfg.get("agents_md_count")) + " commands=" + str(cfg.get("commands_md_count")) + " skills=" + str(cfg.get("skills_count")))
+        if cfg.get("default_agent"):
+            print("default_agent: " + str(cfg["default_agent"]) + " providers: " + ",".join(cfg.get("provider_names", [])))
+        for w in report["warnings"]:
+            print("warning: " + w)
+        print("capabilities: " + str(sum(1 for c in CAPABILITIES if c["status"] == "verified")) + " verified, " + str(sum(1 for c in CAPABILITIES if c["status"] == "documented-unverified")) + " documented-unverified, " + str(sum(1 for c in CAPABILITIES if c["status"] == "unsupported")) + " unsupported")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv))

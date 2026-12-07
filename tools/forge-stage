@@ -1,0 +1,189 @@
+#!/usr/bin/env python3
+"""forge-stage - isolated staging/dry-run for the FORGE portable core.
+
+Stages distribution/ into a temporary destination mirroring an OpenCode
+config home (agents/, skills/, forge/bin/, opencode.json.example) without
+touching any live installation. Preflight-validates the source, refuses to
+overwrite pre-existing differing files, rejects symlinks, and records a
+sha256 manifest so --cleanup removes only test-owned files whose hashes
+still match. No sudo, no network. Exit: 0 ok, 1 validation failed,
+2 usage error, 3 conflicts.
+"""
+import hashlib
+import json
+import os
+import shutil
+import subprocess
+import sys
+
+BIN_TOOLS = ["forge-state", "forge-authz", "forge-skills"]
+
+
+def sha256(path):
+    h = hashlib.sha256()
+    with open(path, "rb") as f:
+        for chunk in iter(lambda: f.read(65536), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def repo_root():
+    return os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+
+
+def build_plan(source):
+    plan = []  # (src_abs, dest_rel)
+    agents = os.path.join(source, "agents")
+    for dirpath, _dirs, files in os.walk(agents):
+        for f in sorted(files):
+            if f.endswith(".md"):
+                src = os.path.join(dirpath, f)
+                # Stage flat into agents/ (the proven runtime layout);
+                # source may organise by subdirectory.
+                plan.append((src, os.path.join("agents", f)))
+    skills = os.path.join(source, "skills")
+    if os.path.isdir(skills):
+        for entry in sorted(os.listdir(skills)):
+            sk = os.path.join(skills, entry, "SKILL.md")
+            if os.path.isfile(sk):
+                plan.append((sk, os.path.join("skills", entry, "SKILL.md")))
+    tmpl = os.path.join(source, "opencode.json.example")
+    if os.path.isfile(tmpl):
+        plan.append((tmpl, "opencode.json.example"))
+    root = repo_root()
+    for tool in BIN_TOOLS:
+        src = os.path.join(root, "tools", tool)
+        if os.path.isfile(src):
+            plan.append((src, os.path.join("forge", "bin", tool)))
+    readme = os.path.join(source, "README.md")
+    if os.path.isfile(readme):
+        plan.append((readme, os.path.join("forge", "README.md")))
+    return plan
+
+
+def find_conflicts(dest, plan, manifest_files):
+    conflicts = []
+    for src, rel in plan:
+        if os.path.islink(src):
+            conflicts.append(rel + ": source is a symlink (refused)")
+            continue
+        target = os.path.join(dest, rel)
+        if os.path.islink(target):
+            conflicts.append(rel + ": destination is a symlink (refused)")
+            continue
+        if os.path.isfile(target):
+            if rel in manifest_files and sha256(target) == manifest_files[rel]:
+                continue  # previously staged by us, unchanged
+            if sha256(target) == sha256(src):
+                continue  # identical content already present
+            conflicts.append(rel + ": pre-existing differing file (preserved)")
+    return conflicts
+
+
+def load_manifest(dest):
+    mp = os.path.join(dest, "forge-manifest.json")
+    if os.path.isfile(mp):
+        try:
+            return json.load(open(mp, encoding="utf-8")).get("files", {})
+        except Exception:
+            return {}
+    return {}
+
+
+def do_cleanup(dest):
+    mp = os.path.join(dest, "forge-manifest.json")
+    if not os.path.isfile(mp):
+        print("forge-stage: no manifest in dest; refusing cleanup", file=sys.stderr)
+        return 2
+    manifest_files = load_manifest(dest)
+    removed = 0
+    skipped = []
+    for rel, digest in sorted(manifest_files.items()):
+        target = os.path.join(dest, rel)
+        if os.path.islink(target) or not os.path.isfile(target):
+            skipped.append(rel)
+            continue
+        if sha256(target) != digest:
+            skipped.append(rel + " (modified since staging)")
+            continue
+        os.remove(target)
+        removed += 1
+    os.remove(mp)
+    for dirpath, dirs, files in os.walk(dest, topdown=False):
+        if dirpath != dest and not dirs and not files:
+            os.rmdir(dirpath)
+    print(json.dumps({"removed": removed, "skipped": skipped}))
+    return 0
+
+
+def main(argv):
+    dest = None
+    source = os.path.join(repo_root(), "distribution")
+    dry_run = "--dry-run" in argv
+    cleanup = "--cleanup" in argv
+    as_json = "--json" in argv
+    it = iter(range(len(argv)))
+    for i in it:
+        a = argv[i]
+        if a == "--dest" and i + 1 < len(argv):
+            dest = argv[i + 1]
+            argv[i + 1] = ""
+        elif a == "--source" and i + 1 < len(argv):
+            source = argv[i + 1]
+            argv[i + 1] = ""
+    if not dest:
+        print("usage: forge-stage --dest DIR [--source DIR] [--dry-run|--cleanup] [--json]", file=sys.stderr)
+        return 2
+    dest = os.path.abspath(dest)
+    if cleanup:
+        return do_cleanup(dest)
+    if not os.path.isdir(source):
+        print("forge-stage: source not found: " + source, file=sys.stderr)
+        return 2
+    validator = os.path.join(repo_root(), "tools", "forge-validate")
+    if os.path.isfile(validator):
+        v = subprocess.run([sys.executable, validator, source], capture_output=True, text=True)
+        if v.returncode != 0:
+            print("forge-stage: source validation failed, nothing staged")
+            print(v.stdout + v.stderr)
+            return 1
+    plan = build_plan(source)
+    manifest_files = load_manifest(dest)
+    conflicts = find_conflicts(dest, plan, manifest_files)
+    report = {"dest": dest, "source": source, "dry_run": dry_run, "files": len(plan), "conflicts": conflicts}
+    if conflicts:
+        print(json.dumps(report, indent=2) if as_json else "CONFLICTS: " + "; ".join(conflicts))
+        return 3
+    if dry_run:
+        report["planned"] = [rel for _s, rel in plan]
+        print(json.dumps(report, indent=2) if as_json else "dry-run: would stage " + str(len(plan)) + " files into " + dest + " (no writes)")
+        return 0
+    staged = {}
+    for src, rel in plan:
+        target = os.path.join(dest, rel)
+        os.makedirs(os.path.dirname(target), exist_ok=True)
+        if os.path.isfile(target) and sha256(target) == sha256(src):
+            staged[rel] = sha256(src)
+            continue
+        shutil.copyfile(src, target)
+        if rel.startswith(os.path.join("forge", "bin")):
+            os.chmod(target, 0o755)
+        staged[rel] = sha256(target)
+    manifest = {"tool": "forge-stage/1", "source": source, "files": staged}
+    with open(os.path.join(dest, "forge-manifest.json"), "w", encoding="utf-8") as f:
+        json.dump(manifest, f, indent=2, sort_keys=True)
+        f.write(chr(10))
+    report["staged"] = len(staged)
+    if os.path.isfile(validator):
+        v = subprocess.run([sys.executable, validator, dest], capture_output=True, text=True)
+        report["dest_validation_exit"] = v.returncode
+        if v.returncode != 0:
+            print(json.dumps(report, indent=2) if as_json else "staged but dest validation FAILED")
+            print(v.stdout + v.stderr)
+            return 1
+    print(json.dumps(report, indent=2) if as_json else "staged " + str(len(staged)) + " files into " + dest + " (validation PASS)")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv))

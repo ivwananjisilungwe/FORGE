@@ -1,0 +1,5 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128" role="img" aria-label="FORGE logo">
+  <rect x="8" y="8" width="112" height="112" rx="24" fill="#111827"/>
+  <path d="M40 32h48v14H56v14h28v14H56v22H40z" fill="#f97316"/>
+  <path d="M84 96l12-12 8 8-12 12z" fill="#f97316" opacity="0.7"/>
+</svg>

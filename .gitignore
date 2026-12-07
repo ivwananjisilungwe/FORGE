@@ -1,0 +1,19 @@
+# Private operator material - never commit
+private-env.sh
+.env
+.env.*
+auth.json
+service.json
+opencode.json
+*.bak.*
+*.db
+*.log
+
+# Local state
+.local/
+state/
+sessions/
+node_modules/
+__pycache__/
+*.pyc
+.DS_Store

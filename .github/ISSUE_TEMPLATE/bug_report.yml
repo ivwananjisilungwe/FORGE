@@ -1,0 +1,38 @@
+name: Bug report
+description: Report a defect in FORGE
+labels: [bug]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for reporting. Never include credentials, private paths or
+        proprietary code in a public issue.
+  - type: input
+    id: version
+    attributes:
+      label: FORGE version
+      placeholder: 0.1.0-alpha.1
+    validations:
+      required: true
+  - type: input
+    id: opencode
+    attributes:
+      label: OpenCode version
+      placeholder: output of opencode --version
+  - type: textarea
+    id: expected
+    attributes:
+      label: Expected behaviour
+    validations:
+      required: true
+  - type: textarea
+    id: actual
+    attributes:
+      label: Actual behaviour and reproduction steps
+      description: Exact command, actual output, exit code.
+    validations:
+      required: true
+  - type: textarea
+    id: logs
+    attributes:
+      label: Relevant logs (redacted)

@@ -1,0 +1,131 @@
+#!/usr/bin/env bash
+# forge-authz — Authorization engine for FORGE missions (FORGE-BUILD-02).
+#
+# Classifies actions against the FORGE Authorization Engine (mission §10):
+#   READ_ONLY            -> allowed by default (no gate)
+#   LOCAL_MUTATION       -> allowed under BUILD/FIX/PLAN/REVIEW missions (+ownership check)
+#   GIT_MUTATION         -> blocked by default; requires explicit user authorization
+#   INTEGRATION_MUTATION -> blocked by default; requires user authorization
+#   EXTERNAL_ACTION      -> blocked by default; requires user authorization
+#   HIGH_RISK            -> NEVER inferred; surfaced to the user always
+#
+# ADVISORY ONLY (Phase 01): this tool classifies action *text*. It is not a
+# security boundary and cannot resist bypass via scripts, interpreters,
+# aliasing, encoding, or tool composition. Runtime permission rules in the
+# agent definitions are the enforced layer when matched; forge-authz is a
+# conservative advisory check. Output marks advisory=true, enforced=false.
+# Exit codes: classify 0; gate 0 authorized / 1 denied; authorize 0 / 2 usage.
+#
+# Usage:
+#   forge-authz classify --action "git push" [--mission BUILD]
+#   forge-authz gate     --action "git push" [--state FILE]          (exit 0 if authorized)
+#   forge-authz authorize --action "git push" --scope "..." --by "user" --at "ISO" [--state FILE]
+set -euo pipefail
+STATE_ROOT="${FORGE_STATE_ROOT:-$HOME/.local/state/opencode/forge/sessions}"
+SESSION="${OPENCODE_SESSION_ID:-}"
+
+ACTION=""; MISSION=""; STATE=""; SCOPE=""; BY=""; AT=""; OP="classify"
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    classify|gate|authorize) OP="$1"; shift ;;
+    --action) ACTION="${2:-}"; shift 2 ;;
+    --mission) MISSION="${2:-}"; shift 2 ;;
+    --state) STATE="${2:-}"; shift 2 ;;
+    --scope) SCOPE="${2:-}"; shift 2 ;;
+    --by) BY="${2:-}"; shift 2 ;;
+    --at) AT="${2:-}"; shift 2 ;;
+    -h|--help) sed -n '2,32p' "$0"; exit 0 ;;
+    *) echo "forge-authz: unknown argument: $1" >&2; exit 2 ;;
+  esac
+done
+
+state_file() {
+  if [[ -n "$STATE" ]]; then echo "$STATE"; elif [[ -n "$SESSION" ]]; then echo "$STATE_ROOT/$SESSION.json"; fi
+}
+SF="$(state_file || true)"
+
+python3 - "$ACTION" "$MISSION" "$OP" "$SF" "$SCOPE" "$BY" "$AT" <<'PY'
+import json, os, re, sys
+
+SF = sys.argv[4] or ""
+
+action = (sys.argv[1] or "").lower()
+mission = sys.argv[2] or ""
+op = sys.argv[3]
+state_file = sys.argv[4] or ""
+scope, by, at = sys.argv[5], sys.argv[6], sys.argv[7]
+a = action.strip()
+
+if op == "classify":
+    HIGH_RISK = [r"force[\s_-]?push", r"git\s+push[^|;&]*--force", r"git\s+push[^|;&]*\s-f(\s|$)", r"git\s+clean\s+-[a-z]*f", r"\|\s*(sudo\s+)?(sh|bash)\b", r"\bsudo\b", r"chmod\s+777", r"rm\s+(-[a-z]*r[a-z]*f|-[a-z]*f[a-z]*r|--recursive)", r"find\b[^|;&]*-delete\b", r"(read|cat|open|view|show|print|expose)\b[^|;&]*\.(env)\b", r"(read|cat|open|view|show|print|expose)\b[^|;&]*\b(password|secret|credential)\b", r"\beval\b", r"history\s+rewrite", r"reset\s+--hard", r"\bgit\s+reset", r"rm\s+-rf", r"delete\s+.*\bprod",
+                 r"rotate\s+.*\bcred", r"publish\s+.*\bpackage", r"real\s+financial", r"deploy\s+production",
+                 r"destructive\s+db\s+migration", r"drop\s+table", r"delete\s+.*production\s+data",
+                 r"modify\s+\S*\bpassword\b", r"change\s+\S*\bcredential\b"]
+    GIT_MUT = [r"\bgit\s+commit", r"\bgit\s+push", r"\bgit\s+checkout", r"\bgit\s+branch\s", r"\bgit\s+merge",
+               r"\bgit\s+rebase", r"\bgit\s+tag\b", r"\bgit\s+add\b", r"\bgit\s+stash", r"\bgit\s+reset\b",
+               r"\bgit\s+mv\b", r"\bgit\s+rm\b", r"\bgit\s+restore\b"]
+    GIT_RO  = [r"\bgit\s+status", r"\bgit\s+log", r"\bgit\s+diff", r"\bgit\s+show", r"\bgit\s+for-each-ref",
+               r"\bgit\s+rev-parse", r"\bgit\s+merge-base", r"\bgit\s+ls-files", r"\bgit\s+blame"]
+    READ_ONLY = [r"^read\b", r"\bread\b", r"\binspect\b", r"\blocate\b", r"\bsearch\b", r"\bfind\b", r"\bgrep\b",
+                 r"\bview\b", r"\bverify\b", r"\bstatus\b", r"\bshow\b"]
+    EXTERNAL = [r"workflow\s+dispatch", r"gh\s+workflow\s+run", r"\bcreate\s+pr\b", r"npm\s+publish",
+                r"vercel\s+deploy", r"release\s+publish", r"migrate.*\bprod", r"modify\s+\S*\.env\b",
+                r"change\s+cloud\s+infrastructure", r"kubectl\s+(apply|delete|scale)"]
+    LOCAL_MUT = [r"\bedit\b", r"\bwrite\b", r"\bcreate\b", r"\bmodify\b", r"\bdelete\b", r"\bformat\b",
+                 r"\bfix\b", r"\bimplement\b", r"\badd\b", r"\bremove\b", r"\binstall\b", r"\bbuild\b", r"\bmigrate\b",
+                 r"\bpytest\b", r"\bmvn\b", r"\bnpm\s+test", r"\bnpm\s+run\b", r"\bcargo\s+test", r"\bmake\s+test"]
+    def hits(pats): return [p for p in pats if re.search(p, a)]
+    if hits(HIGH_RISK):
+        r = {"class": "HIGH_RISK", "effect": "blocked by default — never inferred", "gate": "FOUNDER_CONFIRMATION_REQUIRED"}
+    elif hits(GIT_MUT) and not hits(GIT_RO):
+        r = {"class": "GIT_MUTATION", "effect": "blocked by default — requires explicit user authorization", "gate": "USER_AUTH_REQUIRED"}
+    elif hits(EXTERNAL):
+        r = {"class": "EXTERNAL_ACTION", "effect": "blocked by default — requires explicit user authorization", "gate": "USER_AUTH_REQUIRED"}
+    elif hits(GIT_RO) or hits(READ_ONLY):
+        r = {"class": "READ_ONLY", "effect": "allowed by default (no gate)", "gate": "NONE"}
+    elif hits(LOCAL_MUT):
+        r = {"class": "LOCAL_MUTATION",
+             "effect": f"allowed under mission {mission}" if mission in ("BUILD","FIX","PLAN","REVIEW")
+                       else f"mission-gated: allowed only under BUILD/FIX/PLAN/REVIEW (got '{mission or 'UNSET'}')",
+             "gate": "MISSION_AUTHORIZED" if mission in ("BUILD","FIX","PLAN","REVIEW") else f"MISSION_GATE[{mission or 'UNSET'}]"}
+    else:
+        r = {"class": "UNCLASSIFIED", "effect": "blocked by default — requires explicit user authorization", "gate": "USER_AUTH_REQUIRED"}
+    r["advisory"] = True
+    r["enforced"] = False
+    print(json.dumps({"action": a, **r})); sys.exit(0)
+
+if op == "gate":
+    st = {}
+    try:
+        st = json.load(open(state_file)) if state_file and os.path.exists(state_file) else {}
+    except Exception:
+        st = {}
+    for e in st.get("authorized", []):
+        if isinstance(e, str) and e.strip() == a:
+            print(json.dumps({"action": a, "verdict": "AUTHORIZED", "exit": 0})); sys.exit(0)
+    print(json.dumps({"action": a, "verdict": "DENIED", "exit": 1}), file=sys.stderr)
+    sys.exit(1)
+
+if op == "authorize":
+    if not SF:
+        print("forge-authz: no state file to record authorization; pass --state or run under a session", file=sys.stderr); sys.exit(2)
+    entry = {"action": a, "mission": mission or None, "scope": scope or None,
+             "authorized_by": by or "user", "at": at or "now"}
+    st = {}
+    try: st = json.load(open(SF)) if os.path.exists(SF) else {}
+    except Exception: st = {}
+    st.setdefault("authorized", []).append(a)
+    st.setdefault("authorizations", []).append(entry)
+    d = os.path.dirname(SF) or "."
+    os.makedirs(d, exist_ok=True)
+    import tempfile
+    fd, tmp = tempfile.mkstemp(dir=d, prefix=".forge-authz-", suffix=".tmp")
+    with os.fdopen(fd, "w") as fh:
+        json.dump(st, fh, indent=2)
+        fh.write(chr(10))
+    os.replace(tmp, SF)
+    print(f"authorized: {a} (mission={mission or '-'}) scope='{scope or ''}' by {by or 'user'}")
+    sys.exit(0)
+
+print(f"forge-authz: no op given", file=sys.stderr); sys.exit(2)
+PY

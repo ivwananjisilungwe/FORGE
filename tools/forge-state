@@ -1,0 +1,245 @@
+#!/usr/bin/env bash
+# forge-state - session checkpoint helper for the FORGE agent.
+#
+# State lives at: ~/.local/state/opencode/forge/sessions/<session-id>.json
+# Session id comes from $OPENCODE_SESSION_ID unless --session is given.
+# Schema: forge_state_schema=1 (added Phase 01; older files without the
+# field remain readable - fields are only ever added, never renamed).
+#
+# Usage:
+#   forge-state set --objective "..." --task T1=completed --child T3=ses_x
+#                   --done "..." --verify "..." --next "..." --blocker "none"
+#                   [--session ses_x]
+#   forge-state get   [--session ses_x] [--json]
+#   forge-state list  [--limit N] [--json]   (newest first; --limit 0 = all)
+#   forge-state clear [--session ses_x]
+#
+# Writes are atomic (tempfile + rename under an advisory file lock).
+# Never store secrets or transcript dumps in a checkpoint.
+# Performance (Phase 01): list uses ONE python process, stat-sorts by mtime,
+# and parses at most --limit files (previously one python per file).
+
+set -euo pipefail
+
+STATE_ROOT="${FORGE_STATE_ROOT:-$HOME/.local/state/opencode/forge/sessions}"
+SESSION="${OPENCODE_SESSION_ID:-}"
+MODE="${1:-}"
+shift || true
+
+OBJECTIVE=""
+TASKS_S=""; CHILDREN_S=""; DONE_S=""; VERIFY_S=""; NEXT_S=""; BLOCKERS_S=""; SETS_S=""
+AS_JSON=0; LIMIT=0
+
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    --session)   SESSION="${2:-}"; shift 2 ;;
+    --objective) OBJECTIVE="${2:-}"; shift 2 ;;
+    --task)      TASKS_S+="${2:-}"$'\n'; shift 2 ;;
+    --child)     CHILDREN_S+="${2:-}"$'\n'; shift 2 ;;
+    --done)      DONE_S+="${2:-}"$'\n'; shift 2 ;;
+    --verify)    VERIFY_S+="${2:-}"$'\n'; shift 2 ;;
+    --next)      NEXT_S+="${2:-}"$'\n'; shift 2 ;;
+    --blocker)   BLOCKERS_S+="${2:-}"$'\n'; shift 2 ;;
+    --set)       SETS_S+="${2:-}"$'\n'; shift 2 ;;
+    --limit)     LIMIT="${2:-0}"; shift 2 ;;
+    --json)      AS_JSON=1; shift ;;
+    -h|--help)   sed -n '2,24p' "$0"; exit 0 ;;
+    *) echo "forge-state: unknown argument: $1" >&2; exit 2 ;;
+  esac
+done
+
+case "$LIMIT" in
+  ''|*[!0-9]*) echo "forge-state: --limit must be a non-negative integer" >&2; exit 2 ;;
+esac
+
+if [[ -z "$SESSION" && "$MODE" != "list" ]]; then
+  echo "forge-state: no session id (set OPENCODE_SESSION_ID or pass --session)" >&2
+  exit 2
+fi
+
+case "$SESSION" in
+  *[!A-Za-z0-9_.-]*) echo "forge-state: invalid session id" >&2; exit 2 ;;
+esac
+
+mkdir -p "$STATE_ROOT"
+FILE="$STATE_ROOT/$SESSION.json"
+
+if [[ "$MODE" == "list" ]]; then
+  python3 - "$STATE_ROOT" "$LIMIT" "$AS_JSON" <<'PY'
+import json, os, sys
+root, limit_s, as_json = sys.argv[1], int(sys.argv[2]), sys.argv[3] == "1"
+entries = []
+skipped = 0
+try:
+    names = [n for n in os.listdir(root) if n.endswith(".json")]
+except FileNotFoundError:
+    names = []
+total = len(names)
+stamped = []
+for n in names:
+    p = os.path.join(root, n)
+    try:
+        stamped.append((os.stat(p).st_mtime, p))
+    except OSError:
+        skipped += 1
+stamped.sort(reverse=True)
+if limit_s > 0:
+    stamped = stamped[:limit_s]
+rows = []
+for _mtime, p in stamped:
+    base = os.path.basename(p)[:-5]
+    try:
+        with open(p, encoding="utf-8") as fh:
+            d = json.load(fh)
+    except Exception:
+        skipped += 1
+        if as_json:
+            rows.append({"session": base, "unreadable": True})
+        else:
+            print(base + "\t<unreadable>")
+        continue
+    tasks = d.get("tasks", {}) if isinstance(d, dict) else {}
+    if not isinstance(tasks, dict):
+        tasks = {}
+    open_n = sum(1 for v in tasks.values() if v not in ("completed", "cancelled"))
+    row = {
+        "session": d.get("session", "?") if isinstance(d, dict) else "?",
+        "updated_at": d.get("updated_at", "?") if isinstance(d, dict) else "?",
+        "tasks": len(tasks),
+        "open": open_n,
+        "objective": (d.get("objective", "") or "")[:70] if isinstance(d, dict) else "",
+    }
+    rows.append(row)
+    if not as_json:
+        print(row["session"] + "\t" + str(row["updated_at"]) + "\t" + str(row["tasks"]) + " tasks, " + str(row["open"]) + " open\t" + row["objective"])
+if as_json:
+    print(json.dumps({"checkpoints": rows, "skipped": skipped, "total": total}))
+elif total == 0:
+    print("no checkpoints in " + root)
+elif skipped:
+    print("# skipped unreadable: " + str(skipped) + " of " + str(total), file=sys.stderr)
+PY
+  exit 0
+fi
+
+if [[ "$MODE" == "clear" ]]; then
+  rm -f "$FILE"
+  echo "cleared $FILE"
+  exit 0
+fi
+
+if [[ "$MODE" == "get" ]]; then
+  if [[ ! -f "$FILE" ]]; then
+    echo "forge-state: no checkpoint for $SESSION" >&2
+    exit 1
+  fi
+  if [[ "$AS_JSON" == "1" ]]; then
+    cat "$FILE"
+  else
+    python3 - "$FILE" <<'PY'
+import json, sys
+try:
+    print(json.dumps(json.load(open(sys.argv[1], encoding="utf-8")), indent=2))
+except Exception as e:
+    print("forge-state: checkpoint is unreadable/malformed: " + type(e).__name__, file=sys.stderr)
+    sys.exit(1)
+PY
+  fi
+  exit 0
+fi
+
+if [[ "$MODE" != "set" ]]; then
+  echo "forge-state: usage: forge-state {set|get|list|clear} [options]" >&2
+  exit 2
+fi
+
+python3 - "$FILE" "$SESSION" "$OBJECTIVE" "$TASKS_S" "$CHILDREN_S" "$DONE_S" "$VERIFY_S" "$NEXT_S" "$BLOCKERS_S" "$SETS_S" <<'PY'
+import json, os, sys, tempfile, datetime
+
+path, session, objective, tasks_s, children_s, done_s, verify_s, next_s, blockers_s, sets_s = sys.argv[1:11]
+
+def pairs(raw):
+    out = {}
+    for line in raw.splitlines():
+        line = line.strip()
+        if not line or "=" not in line:
+            continue
+        k, v = line.split("=", 1)
+        out[k.strip()] = v.strip()
+    return out
+
+def lines(raw):
+    return [x.strip() for x in raw.splitlines() if x.strip()]
+
+lock_path = path + ".lock"
+lock_fd = None
+try:
+    import fcntl
+    lock_fd = os.open(lock_path, os.O_CREAT | os.O_RDWR, 0o644)
+    fcntl.flock(lock_fd, fcntl.LOCK_EX)
+except Exception:
+    lock_fd = None
+try:
+    data = {}
+    if os.path.exists(path):
+        try:
+            loaded = json.load(open(path, encoding="utf-8"))
+            if isinstance(loaded, dict):
+                data = loaded
+        except Exception:
+            data = {}
+    now = datetime.datetime.now(datetime.timezone.utc).replace(microsecond=0).isoformat()
+    data["forge_state_schema"] = 1
+    data["session"] = session
+    data.setdefault("created_at", now)
+    data["updated_at"] = now
+    if objective:
+        data["objective"] = objective
+    if not isinstance(data.get("tasks"), dict):
+        data["tasks"] = {}
+    data["tasks"].update(pairs(tasks_s))
+    if not isinstance(data.get("children"), dict):
+        data["children"] = {}
+    data["children"].update(pairs(children_s))
+    if lines(done_s):
+        data["completed"] = lines(done_s)
+    if lines(verify_s):
+        data["verification"] = lines(verify_s)
+    if lines(next_s):
+        data["next_steps"] = lines(next_s)
+    if lines(blockers_s):
+        data["blockers"] = [b for b in lines(blockers_s) if b.lower() != "none"]
+    for kv in lines(sets_s):
+        if "=" not in kv:
+            continue
+        k, v = kv.split("=", 1)
+        k = k.strip()
+        if not k:
+            continue
+        try:
+            data[k] = json.loads(v.strip())
+        except Exception:
+            data[k] = v.strip()
+    d = os.path.dirname(path) or "."
+    fd, tmp = tempfile.mkstemp(dir=d, prefix=".forge-state-", suffix=".tmp")
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            json.dump(data, f, indent=2, sort_keys=False)
+            f.write(chr(10))
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(tmp, path)
+    except Exception:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise
+finally:
+    if lock_fd is not None:
+        os.close(lock_fd)
+print("saved " + path)
+print("objective: " + str(data.get("objective", "-")))
+for k, v in data.get("tasks", {}).items():
+    print("  " + str(k) + ": " + str(v))
+PY

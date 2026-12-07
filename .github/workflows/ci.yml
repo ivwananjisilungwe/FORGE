@@ -1,0 +1,29 @@
+name: CI
+
+permissions:
+  contents: read
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Validate distribution
+        run: tools/forge-validate distribution
+      - name: Unit tests
+        run: python3 -m unittest discover -s tests -v
+      - name: Deterministic benchmarks
+        run: tools/forge-bench --mode deterministic
+      - name: Installer smoke test
+        run: |
+          tools/forge-install install --dest /tmp/forge-ci
+          tools/forge-install status --dest /tmp/forge-ci
+          tools/forge-install uninstall --dest /tmp/forge-ci

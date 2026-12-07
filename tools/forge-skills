@@ -1,0 +1,106 @@
+#!/usr/bin/env bash
+# forge-skills — Skill router for FORGE missions (FORGE-BUILD-02, mission §12).
+#
+# Discovers FORGE skills from ~/.config/opencode/skills/*/SKILL.md (name +
+# description frontmatter), scores them against a mission intent, selects the
+# useful ones (top matches), records the selection in session state
+# (skills_selected; skills_unavailable for no-match), and records skills_used
+# when the orchestrator actually loads them.
+#
+# Usage:
+#   forge-skills discover                        -> print discovered skill table
+#   forge-skills select --intent "<mission text>" -> select + record skills_selected
+#   forge-skills no-match --intent "<text>"       -> select + print NO_MATCH on no match
+#   forge-skills used --ids "a,b"                 -> record skills_used
+set -euo pipefail
+ROOT="${FORGE_SKILLS_ROOT:-$HOME/.config/opencode/skills}"
+SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
+if [[ -n "${FORGE_STATE_BIN:-}" ]]; then
+  export FORGE_STATE_BIN
+elif [[ -x "$SCRIPT_DIR/forge-state" ]]; then
+  FORGE_STATE_BIN="$SCRIPT_DIR/forge-state"; export FORGE_STATE_BIN
+elif command -v forge-state >/dev/null 2>&1; then
+  FORGE_STATE_BIN="$(command -v forge-state)"; export FORGE_STATE_BIN
+fi
+
+op="${1:-}"; shift || true
+python3 - "$op" "$@" <<'PY'
+import json, os, re, subprocess, sys
+
+op = sys.argv[1] if len(sys.argv) > 1 else ""
+args = sys.argv[2:]
+
+def flag(name):
+    return args[args.index(name)+1] if name in args and args.index(name)+1 < len(args) else ""
+
+root = os.environ.get("FORGE_SKILLS_ROOT", os.path.expanduser("~/.config/opencode/skills"))
+session = os.environ.get("OPENCODE_SESSION_ID", "")
+
+def discover_skills():
+    rows = []
+    if os.path.isdir(root):
+        for d in sorted(os.listdir(root)):
+            p = os.path.join(root, d, "SKILL.md")
+            if not os.path.isfile(p):
+                continue
+            try: text = open(p, encoding="utf-8").read()
+            except Exception: continue
+            name, desc = d, ""
+            m = re.match(r"^---\s*\n(.*?)\n---", text, re.S)
+            if m:
+                for line in m.group(1).splitlines():
+                    k, _, v = line.partition(":")
+                    if k.strip() == "name" and not name: name = v.strip().strip("\"'") or d
+                    if k.strip() == "description" and not desc: desc = v.strip()
+            rows.append({"id": d, "name": name, "description": " ".join(desc.split())[:200]})
+    return rows
+
+def select(intent):
+    tokens = sorted({t for t in re.split(r"[^a-z0-9]+", intent.lower()) if len(t) >= 3})
+    scored = []
+    for r in discover_skills():
+        hay = (r["id"] + " " + r["name"] + " " + r["description"]).lower()
+        total, hits = 0, []
+        for t in tokens:
+            if t in r["id"]: total += 3; hits.append(t)
+            if t in r["name"].lower(): total += 2; hits.append(t)
+            if t in hay and t not in hits: total += 1; hits.append(t)
+        if total > 0: scored.append({"id": r["id"], "score": total, "hits": sorted(set(hits))})
+    scored.sort(key=lambda s: (-s["score"], s["id"]))
+    return scored[:4]
+
+def forge_state(*fargs):
+    try:
+        state_bin = os.environ.get("FORGE_STATE_BIN", "")
+        if state_bin:
+            subprocess.run(["bash", state_bin, *fargs], check=False)
+    except Exception:
+        pass
+
+if op == "discover":
+    print(json.dumps(discover_skills(), indent=2)); sys.exit(0)
+
+if op in ("select", "no-match"):
+    intent = flag("--intent")
+    sel = select(intent)
+    if not sel:
+        print("NO_MATCH: no skill description matched intent: '%s'" % intent)
+        if session: forge_state("set", "--session", session, "--set", 'skills_selected=[]')
+        sys.exit(0)
+    print("SKILLS_SELECTED: " + ",".join(s["id"] for s in sel))
+    for s in sel:
+        print("  %s (score=%s, tokens=%s)" % (s["id"], s["score"], ",".join(s["hits"])))
+    if session:
+        forge_state("set", "--session", session, "--set", "skills_selected=" + json.dumps([s["id"] for s in sel]))
+    sys.exit(0)
+
+if op == "used":
+    ids = flag("--ids")
+    if session and ids:
+        forge_state("set", "--session", session, "--set", "skills_used=" + json.dumps([x.strip() for x in ids.split(",") if x.strip()]))
+    print("SKILLS_USED: " + ids)
+    sys.exit(0)
+
+print("forge-skills: usage: forge-skills {discover|select|no-match|used} [--intent|--ids]", file=sys.stderr)
+sys.exit(2)
+PY

@@ -1,0 +1,158 @@
+#!/usr/bin/env python3
+"""forge-validate - validate a FORGE distributable/staged tree (stdlib only).
+
+Checks agent frontmatter (description/mode/permissions), forbids wildcard
+allow rules, pinned models (unless --allow-pinned-models), machine-specific
+paths and secret shapes, subagent recursion denials, skill frontmatter, and
+JSON template syntax. Exit: 0 pass, 1 validation failure, 2 usage error.
+"""
+import json
+import os
+import sys
+
+EFFECTS = {"allow", "deny", "ask"}
+SECRET_TOKENS = [
+    "BEGIN" + chr(32) + "PRIVATE" + chr(32) + "KEY",
+    "gh" + "p_",
+    "github" + "_pat_",
+    "AKIA" + "[0-9A-Z]",
+]
+HOME_MARK = "/" + "home" + "/"
+READONLY_AGENTS = {"forge-architect", "forge-security", "forge-reviewer", "worker-explorer"}
+
+
+def value_of(stripped):
+    return stripped.split(":", 1)[1].strip().strip('"') if ":" in stripped else ""
+
+
+def parse_frontmatter(text):
+    if not text.startswith("---"):
+        return None
+    parts = text.split("---", 2)
+    if len(parts) < 3:
+        return None
+    fm = {}
+    rules = []
+    cur = None
+    for line in parts[1].splitlines():
+        s = line.strip()
+        if s.startswith("- action:"):
+            cur = {"action": value_of(s), "resource": "", "effect": ""}
+            rules.append(cur)
+            continue
+        if cur is not None and s.startswith("resource:"):
+            cur["resource"] = value_of(s)
+            continue
+        if cur is not None and s.startswith("effect:"):
+            cur["effect"] = value_of(s)
+            continue
+        if line and not line[0].isspace() and not s.startswith("-") and ":" in s:
+            fm[s.split(":", 1)[0].strip()] = value_of(s)
+    fm["_rules"] = rules
+    return fm
+
+
+def scan_secrets(path, text, errors):
+    for tok in SECRET_TOKENS:
+        if tok in text:
+            errors.append(path + ": secret-shaped token present")
+    if HOME_MARK in text:
+        errors.append(path + ": machine-specific absolute home path present")
+
+
+def validate_tree(root, allow_pinned):
+    errors = []
+    agents_dir = os.path.join(root, "agents")
+    if not os.path.isdir(agents_dir):
+        return ["missing agents directory: " + agents_dir]
+    agent_files = []
+    for dirpath, _dirs, files in os.walk(agents_dir):
+        for f in sorted(files):
+            if f.endswith(".md"):
+                agent_files.append(os.path.join(dirpath, f))
+    if not agent_files:
+        return ["no agent files found under " + agents_dir]
+    primaries = 0
+    for path in agent_files:
+        text = open(path, encoding="utf-8", errors="ignore").read()
+        scan_secrets(path, text, errors)
+        fm = parse_frontmatter(text)
+        name = os.path.splitext(os.path.basename(path))[0]
+        if fm is None:
+            errors.append(path + ": missing/invalid frontmatter")
+            continue
+        if len(fm.get("description", "")) < 20:
+            errors.append(path + ": description missing or too short")
+        mode = fm.get("mode", "")
+        if mode not in ("primary", "subagent"):
+            errors.append(path + ": mode must be primary or subagent")
+        if mode == "primary":
+            primaries += 1
+        if "model" in fm and not allow_pinned:
+            errors.append(path + ": hardcoded model pin present")
+        rules = fm.get("_rules", [])
+        if not rules:
+            errors.append(path + ": no permission rules parsed")
+        has_subagent_deny = False
+        has_edit_deny = False
+        for r in rules:
+            if r["effect"] not in EFFECTS:
+                errors.append(path + ": invalid effect " + repr(r["effect"]))
+            if r["action"] == "*" and r["resource"] == "*" and r["effect"] == "allow":
+                errors.append(path + ": UNSAFE wildcard allow rule")
+            if r["action"] == "*" and r["effect"] == "allow":
+                errors.append(path + ": UNSAFE wildcard-action allow rule")
+            if r["action"] == "shell" and r["resource"] == "*" and r["effect"] == "allow":
+                errors.append(path + ": UNSAFE unrestricted shell allow rule")
+            if r["action"] == "subagent" and r["effect"] == "deny":
+                has_subagent_deny = True
+            if r["action"] == "edit" and r["effect"] == "deny":
+                has_edit_deny = True
+        if mode == "subagent" and not has_subagent_deny:
+            errors.append(path + ": subagent must deny recursive subagent action")
+        if name in READONLY_AGENTS and not has_edit_deny:
+            errors.append(path + ": read-only role must deny edit")
+    if primaries != 1:
+        errors.append("expected exactly 1 primary agent, found " + str(primaries))
+    skills_dir = os.path.join(root, "skills")
+    if os.path.isdir(skills_dir):
+        for entry in sorted(os.listdir(skills_dir)):
+            sk = os.path.join(skills_dir, entry, "SKILL.md")
+            if os.path.isfile(sk):
+                text = open(sk, encoding="utf-8", errors="ignore").read()
+                scan_secrets(sk, text, errors)
+                fm = parse_frontmatter(text)
+                if fm is None or "name" not in fm or "description" not in fm:
+                    errors.append(sk + ": skill frontmatter must define name and description")
+    tmpl = os.path.join(root, "opencode.json.example")
+    if os.path.isfile(tmpl):
+        raw = open(tmpl, encoding="utf-8").read()
+        try:
+            json.loads(raw)
+        except Exception as e:
+            errors.append(tmpl + ": invalid JSON: " + str(e))
+        if "apiKey" in raw or chr(34) + "provider" + chr(34) in raw:
+            errors.append(tmpl + ": template must not embed provider/credential configuration")
+    return errors
+
+
+def main(argv):
+    allow_pinned = "--allow-pinned-models" in argv
+    as_json = "--json" in argv
+    args = [a for a in argv[1:] if a not in ("--allow-pinned-models", "--json")]
+    if len(args) != 1:
+        print("usage: forge-validate [--json] [--allow-pinned-models] <tree>", file=sys.stderr)
+        return 2
+    errors = validate_tree(args[0], allow_pinned)
+    if as_json:
+        print(json.dumps({"tree": args[0], "ok": not errors, "errors": errors}, indent=2))
+    elif errors:
+        for e in errors:
+            print("FAIL " + e)
+    else:
+        print("PASS forge-validate: " + args[0])
+    return 1 if errors else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv))
