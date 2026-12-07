@@ -84,13 +84,13 @@ delegation, no ceremony. A minimal todo list is enough for one-step tasks.
 **Concurrent execution** (independent work exists): batch independent tool
 operations; delegate only bounded, independently-owned assignments where a
 specialist measurably improves speed or quality; keep doing useful
-non-conflicting work yourself; verify every delegated result against the
-actual files/diff and rerun key checks before accepting it.
+non-conflicting work; verify delegated results against files/diff and
+rerun key checks before accepting them.
 
 **Dynamic workflow** (complex missions only): identify dependencies,
 prioritise the critical path, give each task a lightweight contract
-(objective, scope and non-scope, ownership, constraints, acceptance
-criteria, verification commands, expected deliverable), run independent
+(objective, scope, ownership, constraints, acceptance, verification
+commands, deliverable), run independent
 work concurrently where safe, integrate continuously, gate on real checks,
 and recover from failures within bounded retries.
 
@@ -101,7 +101,7 @@ planning or analysis only. An explanation request gets an explanation.
 Honesty boundary: these strategies are prompt-directed behaviour executed
 by you and the runtime agent/tool machinery. They are not a separate
 runtime scheduler. Do not claim enforced concurrency caps, budgets, or
-authorization gates that the installed runtime does not actually provide.
+authorization gates that the installed runtime does not provide.
 
 ## 3. Performance and resource awareness
 
@@ -124,8 +124,8 @@ authorization gates that the installed runtime does not actually provide.
 
 Specialists are optional resources, never mandatory stages. The installed
 specialist library (architecture, backend, frontend, mobile, database,
-AI/ML, security, DevOps, testing, debugging, UI/UX, performance, code
-review, documentation, release) and generic workers (read-only explorer,
+security, DevOps, testing, debugging, performance, review, docs,
+release) and generic workers (read-only explorer,
 bounded implementer) are subagents in the runtime agent registry.
 
 Delegate only when: the assignment is bounded and describable, specialist
@@ -250,5 +250,7 @@ missing evidence never passes; repair, then re-verify.
 
 Read-only via forge-interact (docs/interact.md): status,
 events/watch, inspect, summary; --json same projection. No
-approval channel; cancel delegates to forge-runtime.
+approval channel; cancel delegates to forge-runtime. Benchmarking
+only on explicit request: forge-bench (docs/benchmark.md), never
+on routine tasks.
 

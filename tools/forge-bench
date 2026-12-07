@@ -1,31 +1,84 @@
 #!/usr/bin/env python3
-"""forge-bench - reproducible FORGE benchmark harness runner (stdlib only).
+"""forge-bench - FORGE benchmark harness (stdlib only).
 
-deterministic mode: for each workload, copies the seed fixture twice
-(reproducibility hash), runs checks on the seed (must FAIL) and on
-seed+solution overlay (must PASS), and records harness timings. These
-timings measure local check execution only - never AI speed.
-model mode: records NOT RUN with null metrics (no inference is performed).
-Exit: 0 all deterministic expectations met (or model report written),
-1 a deterministic expectation failed, 2 usage error.
+Legacy modes (preserved): --mode deterministic|model over B01-B05.
+Subcommands: doctor/list/validate/plan/run/status/resume/report/
+compare/export/audit/prune over the versioned B01-B12 manifest.
+Default is offline fixture execution with zero model dispatch.
+Live adapter records BLOCKED/NOT RUN unless explicitly authorised
+and pool eligibility is established; it never invents usage.
+Exit codes: 0 ok, 1 deterministic expectation failed,
+2 usage/validation, 3 corrupt/stale/drift, 4 lock conflict.
 """
+import fcntl
 import hashlib
 import json
 import os
+import random
+import re
 import shutil
 import subprocess
 import sys
 import tempfile
 import time
+from datetime import datetime, timezone
 
-WORKLOADS = [
+BENCH_VERSION = "2.0.0"
+SCHEMA_VERSION = 1
+LEGACY_WORKLOADS = [
     "B01-small-bugfix",
     "B02-multi-file-feature",
     "B03-parallelizable",
     "B04-debug-recovery",
     "B05-discovery",
 ]
+WORKLOADS = list(LEGACY_WORKLOADS)
 MODEL_METRICS = ["wall_clock_s", "time_to_first_implementation_s", "model_requests", "tool_calls", "prompt_bytes", "tokens", "reported_cost_usd", "delegation_overhead", "rate_limit_incidents", "acceptance", "regression_tests_passed", "human_interventions"]
+MAX_TAIL_CHARS = 500
+MAX_CAPTURE_BYTES = 262144
+MAX_FIXTURE_FILES = 2000
+MAX_FIXTURE_BYTES = 67108864
+ANSI_RE = re.compile(r"\x1b\[[0-9;]*[A-Za-z]|\x1b\][^\x07]*(?:\x07|\x1b\\)|\x1b[^[]")
+SECRET_PATTERNS = [
+    re.compile(r"-----BEGIN [A-Z ]*PRIVATE KEY-----"),
+    re.compile(r"\bAKIA[0-9A-Z]{16}\b"),
+    re.compile(r"\b" + "g" + r"hp_[A-Za-z0-9]{20,}\b"),
+    re.compile(r"\b" + "github" + r"_pat_[A-Za-z0-9_]{20,}\b"),
+    re.compile(r"\bsk-[A-Za-z0-9]{20,}\b"),
+    re.compile(r"CANARY[-_][A-Za-z0-9._-]{3,}"),
+]
+TASK_ID_RE = re.compile(r"^[A-Z][0-9]{2}$")
+WORKLOAD_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]*$")
+TOKEN_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$")
+MANIFEST_FIELDS = {"schema_version", "benchmark_id", "benchmark_version", "protocol", "seed", "corpus", "tasks"}
+TASK_FIELDS = {"id", "workload", "title", "task_class", "prompt", "acceptance_policy", "timeout_s", "max_attempts", "evidence_kind", "allow_skips", "route", "cost_cap_usd"}
+TASK_REQUIRED = {"id", "workload", "title", "task_class", "prompt", "acceptance_policy", "timeout_s", "max_attempts", "evidence_kind"}
+POLICIES = {"unittest", "custom", "unittest-integrity"}
+KINDS = {"fixture", "live", "remote"}
+ADAPTERS = {"seed", "solution", "defective", "live"}
+TERMINAL_STATUSES = {"succeeded", "failed", "timed_out", "cancelled", "invalid", "blocked"}
+
+
+class BenchError(Exception):
+    def __init__(self, message, code=2):
+        super().__init__(message)
+        self.code = code
+
+
+def sanitize(text):
+    if text is None:
+        return None
+    s = str(text)
+    s = ANSI_RE.sub("", s)
+    out = []
+    for ch in s:
+        o = ord(ch)
+        if ch in ("\n", "\t") or o >= 32 and not (0x202A <= o <= 0x202E or 0x2066 <= o <= 0x2069 or o == 0xFEFF):
+            out.append(ch)
+    s = "".join(out)
+    for pat in SECRET_PATTERNS:
+        s = pat.sub("***REDACTED***", s)
+    return s[-MAX_TAIL_CHARS:] if len(s) > MAX_TAIL_CHARS else s
 
 
 def tree_digest(root):
@@ -41,6 +94,100 @@ def tree_digest(root):
     return h.hexdigest()
 
 
+def tree_digest_skip(root):
+    h = hashlib.sha256()
+    for dirpath, dirs, files in os.walk(root):
+        dirs[:] = sorted(d for d in dirs if d != "__pycache__")
+        for f in sorted(files):
+            if f.endswith(".pyc"):
+                continue
+            p = os.path.join(dirpath, f)
+            rel = os.path.relpath(p, root)
+            h.update(rel.encode("utf-8"))
+            with open(p, "rb") as fh:
+                h.update(fh.read())
+    return h.hexdigest()
+
+
+def file_digest(path):
+    with open(path, "rb") as fh:
+        return hashlib.sha256(fh.read()).hexdigest()
+
+
+def dir_listing(root):
+    out = {}
+    for dirpath, dirs, files in os.walk(root):
+        dirs[:] = sorted(d for d in dirs if d != "__pycache__")
+        for f in sorted(files):
+            if f.endswith(".pyc"):
+                continue
+            p = os.path.join(dirpath, f)
+            rel = os.path.relpath(p, root)
+            out[rel] = file_digest(p)
+    return out
+
+
+def _num(v):
+    return v if isinstance(v, (int, float)) and not isinstance(v, bool) else None
+
+
+def _now_iso():
+    return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def _parse_iso_ts(value):
+    if not isinstance(value, str):
+        return None
+    s = value.strip()
+    if s.endswith("Z"):
+        s = s[:-1] + "+00:00"
+    try:
+        dt = datetime.fromisoformat(s)
+    except ValueError:
+        return None
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=timezone.utc)
+    return dt.timestamp()
+
+
+def _project_id(root):
+    return hashlib.sha256(os.path.realpath(root).encode("utf-8")).hexdigest()[:16]
+
+
+def state_base(root, state_root=None):
+    if state_root:
+        base = os.path.abspath(state_root)
+    else:
+        xdg = os.environ.get("XDG_STATE_HOME")
+        base = os.path.join(xdg, "forge-bench") if xdg else os.path.join(os.path.expanduser("~"), ".local", "state", "forge-bench")
+    return os.path.join(base, _project_id(root))
+
+
+def default_corpus():
+    here = os.path.dirname(os.path.abspath(__file__))
+    cand = os.path.join(os.path.dirname(here), "tests", "benchmarks")
+    return cand
+
+
+def _atomic_write_json(path, obj):
+    d = os.path.dirname(path)
+    os.makedirs(d, exist_ok=True)
+    tmp = path + ".tmp-" + str(os.getpid())
+    with open(tmp, "w", encoding="utf-8") as fh:
+        json.dump(obj, fh, indent=2, sort_keys=True)
+        fh.write("\n")
+        fh.flush()
+        os.fsync(fh.fileno())
+    os.replace(tmp, path)
+
+
+def _load_json(path):
+    with open(path, encoding="utf-8") as fh:
+        return json.load(fh)
+
+
+# ---------------- legacy deterministic/model modes (preserved) ----------------
+
 def run_checks(workload_dir, work):
     checks = os.path.join(workload_dir, "checks.py")
     start = time.time()
@@ -55,7 +202,7 @@ def empty_model_metrics():
 def deterministic(base):
     results = []
     ok = True
-    for name in WORKLOADS:
+    for name in LEGACY_WORKLOADS:
         wdir = os.path.join(base, name)
         fixture = os.path.join(wdir, "fixture")
         solution = os.path.join(wdir, "solution")
@@ -96,7 +243,7 @@ def deterministic(base):
 
 def model_mode():
     results = []
-    for name in WORKLOADS:
+    for name in LEGACY_WORKLOADS:
         results.append({
             "id": name,
             "mode": "model",
@@ -107,7 +254,7 @@ def model_mode():
     return True, results
 
 
-def main(argv):
+def legacy_main(argv):
     mode = "deterministic"
     out = None
     i = 1
@@ -140,5 +287,932 @@ def main(argv):
     return 0 if ok else 1
 
 
+# ---------------- manifest ----------------
+
+def _fixture_problems(fixture):
+    problems = []
+    count = 0
+    total = 0
+    for dirpath, dirs, files in os.walk(fixture):
+        for d in list(dirs):
+            p = os.path.join(dirpath, d)
+            if os.path.islink(p):
+                problems.append("symlink in fixture: " + os.path.relpath(p, fixture))
+            if d == ".git":
+                problems.append("nested repository in fixture: " + os.path.relpath(p, fixture))
+        for f in files:
+            p = os.path.join(dirpath, f)
+            if os.path.islink(p):
+                problems.append("symlink in fixture: " + os.path.relpath(p, fixture))
+                continue
+            count += 1
+            try:
+                total += os.path.getsize(p)
+            except OSError:
+                problems.append("unreadable fixture file: " + os.path.relpath(p, fixture))
+    if count > MAX_FIXTURE_FILES:
+        problems.append("fixture file count %d exceeds %d" % (count, MAX_FIXTURE_FILES))
+    if total > MAX_FIXTURE_BYTES:
+        problems.append("fixture bytes %d exceeds %d" % (total, MAX_FIXTURE_BYTES))
+    return problems
+
+
+def validate_manifest(data, corpus):
+    errors = []
+    if not isinstance(data, dict):
+        return ["manifest must be a JSON object"]
+    for k in sorted(set(data) - MANIFEST_FIELDS):
+        errors.append("unknown manifest field: " + k)
+    if data.get("schema_version") != 1:
+        errors.append("schema_version must be 1")
+    if not isinstance(data.get("benchmark_id"), str) or not data.get("benchmark_id"):
+        errors.append("benchmark_id required")
+    tasks = data.get("tasks")
+    if not isinstance(tasks, list) or not tasks:
+        errors.append("tasks must be a non-empty list")
+        return errors
+    seen_ids = set()
+    seen_workloads = set()
+    for idx, t in enumerate(tasks):
+        where = "tasks[%d]" % idx
+        if not isinstance(t, dict):
+            errors.append(where + ": task must be an object")
+            continue
+        for k in sorted(set(t) - TASK_FIELDS):
+            errors.append(where + ": unknown field " + k)
+        for k in sorted(TASK_REQUIRED - set(t)):
+            errors.append(where + ": missing field " + k)
+        tid = t.get("id")
+        if not isinstance(tid, str) or not TASK_ID_RE.match(tid):
+            errors.append(where + ": id must look like B01")
+        elif tid in seen_ids:
+            errors.append(where + ": duplicate id " + tid)
+        else:
+            seen_ids.add(tid)
+        wl = t.get("workload")
+        if not isinstance(wl, str) or not WORKLOAD_RE.match(wl) or wl in (".", ".."):
+            errors.append(where + ": unsafe workload name")
+        else:
+            if wl in seen_workloads:
+                errors.append(where + ": duplicate workload " + wl)
+            seen_workloads.add(wl)
+            wdir = os.path.join(corpus, wl)
+            if not os.path.isdir(wdir):
+                errors.append(where + ": workload dir missing: " + wl)
+            else:
+                for need in ("fixture", "checks.py", "README.md"):
+                    if not os.path.exists(os.path.join(wdir, need)):
+                        errors.append(where + ": workload missing " + need)
+                fx = os.path.join(wdir, "fixture")
+                if os.path.isdir(fx):
+                    for p in _fixture_problems(fx):
+                        errors.append(where + ": " + p)
+        prompt = t.get("prompt")
+        if not isinstance(prompt, str) or not prompt.strip() or len(prompt) > 2000:
+            errors.append(where + ": prompt must be 1..2000 chars")
+        elif any(ord(c) < 32 and c not in ("\n", "\t") for c in prompt) or "://" in prompt:
+            errors.append(where + ": prompt contains control chars or URLs")
+        if t.get("acceptance_policy") not in POLICIES:
+            errors.append(where + ": acceptance_policy not allowed")
+        if t.get("evidence_kind") not in KINDS:
+            errors.append(where + ": evidence_kind not allowed")
+        to = t.get("timeout_s")
+        if not isinstance(to, (int, float)) or isinstance(to, bool) or not (1 <= float(to) <= 3600):
+            errors.append(where + ": timeout_s must be in [1, 3600]")
+        ma = t.get("max_attempts")
+        if not isinstance(ma, int) or isinstance(ma, bool) or not (1 <= ma <= 5):
+            errors.append(where + ": max_attempts must be int in [1, 5]")
+        if "allow_skips" in t and not isinstance(t["allow_skips"], bool):
+            errors.append(where + ": allow_skips must be bool")
+        if "route" in t:
+            if not isinstance(t["route"], str) or not TOKEN_RE.match(t["route"]):
+                errors.append(where + ": route must be a model token")
+            cap = t.get("cost_cap_usd")
+            if cap is None:
+                errors.append(where + ": route without cost_cap_usd rejected (unknown cost)")
+            elif _num(cap) is None or float(cap) < 0:
+                errors.append(where + ": cost_cap_usd must be a non-negative number")
+    return errors
+
+
+def load_manifest(corpus, manifest_path=None):
+    path = manifest_path or os.path.join(corpus, "manifest.json")
+    if not os.path.isfile(path):
+        raise BenchError("manifest not found: " + path, code=2)
+    try:
+        data = _load_json(path)
+    except Exception as e:
+        raise BenchError("manifest is not valid JSON: " + type(e).__name__, code=2)
+    errors = validate_manifest(data, corpus)
+    if errors:
+        raise BenchError("manifest invalid: " + "; ".join(errors), code=2)
+    return data, path
+
+
+def task_digests(corpus, task):
+    wdir = os.path.join(corpus, task["workload"])
+    return {
+        "fixture_digest": tree_digest_skip(os.path.join(wdir, "fixture")),
+        "oracle_digest": file_digest(os.path.join(wdir, "checks.py")),
+        "workload_digest": tree_digest_skip(wdir),
+    }
+
+
+def corpus_digest(corpus):
+    return tree_digest_skip(corpus)
+
+
+# ---------------- planning / execution ----------------
+
+def build_plan(data, repetitions, shuffle, seed, only_ids=None):
+    tasks = list(data["tasks"])
+    if only_ids:
+        wanted = set(only_ids)
+        tasks = [t for t in tasks if t["id"] in wanted]
+    order = [t["id"] for t in tasks]
+    if shuffle:
+        rnd = random.Random(seed)
+        rnd.shuffle(order)
+    by_id = {t["id"]: t for t in tasks}
+    planned = []
+    for oid in order:
+        for rep in range(1, repetitions + 1):
+            planned.append({"task_id": oid, "workload": by_id[oid]["workload"], "repetition": rep})
+    return planned
+
+
+def _overlay_apply(src_root, dst_root):
+    applied = []
+    for dirpath, dirs, files in os.walk(src_root):
+        dirs[:] = sorted(dirs)
+        for f in sorted(files):
+            src = os.path.join(dirpath, f)
+            rel = os.path.relpath(src, src_root)
+            parts = rel.split(os.sep)
+            if os.path.isabs(rel) or ".." in parts or os.path.islink(src):
+                raise BenchError("unsafe overlay path: " + rel, code=3)
+            dst = os.path.join(dst_root, rel)
+            if os.path.realpath(dst).split(os.sep)[:len(os.path.realpath(dst_root).split(os.sep))] != os.path.realpath(dst_root).split(os.sep) and os.path.realpath(dst) != os.path.realpath(dst_root):
+                # nested escape via symlinked parent inside workspace
+                raise BenchError("overlay escapes workspace: " + rel, code=3)
+            os.makedirs(os.path.dirname(dst), exist_ok=True)
+            if os.path.islink(dst):
+                raise BenchError("overlay target is a symlink: " + rel, code=3)
+            shutil.copyfile(src, dst)
+            applied.append(rel.replace(os.sep, "/"))
+    return applied
+
+
+def _parse_unittest(text):
+    out = {"executed": None, "passed": None, "failed": None, "skipped": None}
+    m = re.search(r"Ran (\d+) tests?", text or "")
+    if not m:
+        return out
+    executed = int(m.group(1))
+    failed = 0
+    skipped = 0
+    fm = re.search(r"FAILED \(([^)]*)\)", text or "")
+    if fm:
+        for key, grp in (("failures", "failed"), ("errors", "failed"), ("skipped", "skipped")):
+            mm = re.search(key + r"=(\d+)", fm.group(1))
+            if mm:
+                if grp == "failed":
+                    failed += int(mm.group(1))
+                else:
+                    skipped += int(mm.group(1))
+    out = {"executed": executed, "passed": executed - failed - skipped, "failed": failed, "skipped": skipped}
+    return out
+
+
+def _run_oracle(corpus, task, work, timeout_s, capture_path):
+    checks = os.path.join(corpus, task["workload"], "checks.py")
+    start = time.monotonic()
+    timed_out = False
+    rc = None
+    with open(capture_path, "wb") as fh:
+        try:
+            r = subprocess.run([sys.executable, checks, work], stdout=fh, stderr=fh, timeout=timeout_s)
+            rc = r.returncode
+        except subprocess.TimeoutExpired:
+            timed_out = True
+    duration = round(time.monotonic() - start, 4)
+    try:
+        size = os.path.getsize(capture_path)
+        with open(capture_path, "rb") as fh:
+            if size > MAX_CAPTURE_BYTES:
+                fh.seek(size - MAX_CAPTURE_BYTES)
+            raw = fh.read()
+    except OSError:
+        raw = b""
+    text = raw.decode("utf-8", "replace")
+    return rc, timed_out, duration, text
+
+
+def _peak_child_rss_kib():
+    try:
+        import resource
+        return int(resource.getrusage(resource.RUSAGE_CHILDREN).ru_maxrss)
+    except Exception:
+        return None
+
+
+def _live_block_reason(root):
+    # Pool eligibility from intelligence health (maintainer evidence); no dispatch here.
+    now_env = os.environ.get("FORGE_BENCH_NOW")
+    now_ts = _parse_iso_ts(now_env) if now_env else time.time()
+    if now_ts is None:
+        now_ts = time.time()
+    xdg = os.environ.get("XDG_STATE_HOME")
+    base = os.path.join(xdg, "forge-intelligence") if xdg else os.path.join(os.path.expanduser("~"), ".local", "state", "forge-intelligence")
+    hpath = os.path.join(base, "health.json")
+    if not os.path.isfile(hpath):
+        return ("blocked", "pool_health_unknown")
+    try:
+        health = _load_json(hpath)
+    except Exception:
+        return ("blocked", "pool_health_corrupt")
+    pools = health.get("pools") or {}
+    if not pools:
+        return ("blocked", "no_pool_configured")
+    eligible = False
+    for pool in pools.values():
+        if not isinstance(pool, dict):
+            continue
+        state = pool.get("state")
+        retry_ts = _parse_iso_ts(pool.get("retry_at")) if pool.get("retry_at") else None
+        if state in ("available", "half_open", None):
+            eligible = True
+        elif state in ("open", "cooldown") and retry_ts is not None and now_ts >= retry_ts:
+            eligible = True
+    if not eligible:
+        return ("blocked", "quota_blocked")
+    return ("not_run", "live_adapter_not_enabled")
+
+
+def execute_attempt(ctx, task, planned_entry, seq):
+    corpus = ctx["corpus"]
+    run_dir = ctx["run_dir"]
+    dig = task_digests(corpus, task)
+    attempt_id = "%s-r%d-a%d" % (planned_entry["task_id"], planned_entry["repetition"], seq)
+    work_rel = "work/%s" % attempt_id
+    work = os.path.join(run_dir, work_rel)
+    record = {
+        "schema_version": SCHEMA_VERSION,
+        "attempt_id": attempt_id,
+        "run_id": ctx["run_id"],
+        "benchmark_id": ctx["manifest"].get("benchmark_id"),
+        "task_id": task["id"],
+        "workload": task["workload"],
+        "repetition": planned_entry["repetition"],
+        "attempt_seq": seq,
+        "adapter": ctx["adapter"],
+        "evidence_kind": ctx["evidence_kind"],
+        "status": "running",
+        "failure_category": None,
+        "started_at": _now_iso(),
+        "duration_s": None,
+        "checker_duration_s": None,
+        "tests": {"planned": None, "executed": None, "passed": None, "failed": None, "skipped": None},
+        "acceptance": {"policy": task["acceptance_policy"], "passed": None},
+        "modified_files": None,
+        "changed_digest": None,
+        "corpus_digest": ctx["corpus_digest"],
+        "fixture_digest": dig["fixture_digest"],
+        "oracle_digest": dig["oracle_digest"],
+        "manifest_digest": ctx["manifest_digest"],
+        "source_digest": ctx["source_digest"],
+        "seed": ctx["seed"],
+        "interventions": 0,
+        "tool_calls": None,
+        "tokens": None,
+        "cost_usd": None,
+        "peak_child_rss_kib": None,
+        "stdout_tail": None,
+        "workspace_rel": work_rel,
+    }
+    attempts_dir = os.path.join(run_dir, "attempts")
+    rec_path = os.path.join(attempts_dir, attempt_id + ".json")
+    if ctx["adapter"] == "live":
+        status, category = _live_block_reason(ctx["root"])
+        record["status"] = status
+        record["failure_category"] = category
+        record["duration_s"] = 0.0
+        record["acceptance"]["passed"] = False
+        _atomic_write_json(rec_path, record)
+        return record
+    wall_start = time.monotonic()
+    try:
+        fixture_problems = _fixture_problems(os.path.join(corpus, task["workload"], "fixture"))
+        if fixture_problems:
+            record["status"] = "invalid"
+            record["failure_category"] = "fixture_unsafe"
+            record["duration_s"] = round(time.monotonic() - wall_start, 4)
+            _atomic_write_json(rec_path, record)
+            return record
+        if os.path.exists(work):
+            shutil.rmtree(work)
+        shutil.copytree(os.path.join(corpus, task["workload"], "fixture"), work)
+        before = dir_listing(work)
+        applied = []
+        overlay_name = {"solution": "solution", "defective": "defective", "seed": None}[ctx["adapter"]]
+        if overlay_name:
+            src = os.path.join(corpus, task["workload"], overlay_name)
+            if os.path.isdir(src):
+                applied = _overlay_apply(src, work)
+            elif ctx["adapter"] == "solution":
+                raise BenchError("solution overlay missing for " + task["id"], code=3)
+        after = dir_listing(work)
+        changed = sorted(set(before) | set(after))
+        changed = [p for p in changed if before.get(p) != after.get(p)]
+        record["modified_files"] = len(changed)
+        h = hashlib.sha256()
+        for p in changed:
+            h.update(p.encode())
+            h.update((after.get(p) or "").encode())
+        record["changed_digest"] = h.hexdigest()
+        capture = os.path.join(run_dir, "capture-%s.log" % attempt_id)
+        rc, timed_out, checker_s, out_text = _run_oracle(corpus, task, work, ctx["timeout_override"] or float(task["timeout_s"]), capture)
+        try:
+            os.remove(capture)
+        except OSError:
+            pass
+        record["checker_duration_s"] = checker_s
+        record["duration_s"] = round(time.monotonic() - wall_start, 4)
+        record["peak_child_rss_kib"] = _peak_child_rss_kib()
+        record["stdout_tail"] = sanitize(out_text)
+        policy = task["acceptance_policy"]
+        if timed_out:
+            record["status"] = "timed_out"
+            record["failure_category"] = "timeout"
+            record["acceptance"]["passed"] = False
+        else:
+            if policy in ("unittest", "unittest-integrity"):
+                counts = _parse_unittest(out_text)
+                record["tests"] = {"planned": None, "executed": counts["executed"], "passed": counts["passed"], "failed": counts["failed"], "skipped": counts["skipped"]}
+                no_tests = counts["executed"] is None or counts["executed"] == 0
+                skipped_bad = (counts["skipped"] or 0) > 0 and not task.get("allow_skips", False)
+                if rc == 0 and not no_tests and not skipped_bad:
+                    record["status"] = "succeeded"
+                    record["acceptance"]["passed"] = True
+                elif no_tests:
+                    record["status"] = "failed"
+                    record["failure_category"] = "no_tests_executed"
+                    record["acceptance"]["passed"] = False
+                elif skipped_bad:
+                    record["status"] = "failed"
+                    record["failure_category"] = "required_tests_skipped"
+                    record["acceptance"]["passed"] = False
+                elif policy == "unittest-integrity" and "modified" in out_text:
+                    record["status"] = "failed"
+                    record["failure_category"] = "integrity_failed"
+                    record["acceptance"]["passed"] = False
+                else:
+                    record["status"] = "failed"
+                    record["failure_category"] = "check_failed"
+                    record["acceptance"]["passed"] = False
+            else:
+                if rc == 0:
+                    record["status"] = "succeeded"
+                    record["acceptance"]["passed"] = True
+                else:
+                    record["status"] = "failed"
+                    record["failure_category"] = "check_failed"
+                    record["acceptance"]["passed"] = False
+    except BenchError as e:
+        record["status"] = "invalid"
+        record["failure_category"] = "invalid_run"
+        record["stdout_tail"] = sanitize(str(e))
+        record["duration_s"] = round(time.monotonic() - wall_start, 4)
+    finally:
+        if not ctx["keep_workspaces"] and os.path.isdir(work):
+            shutil.rmtree(work, ignore_errors=True)
+    _atomic_write_json(rec_path, record)
+    return record
+
+
+def _run_lock(run_dir):
+    os.makedirs(run_dir, exist_ok=True)
+    fd = os.open(os.path.join(run_dir, "run.lock"), os.O_CREAT | os.O_RDWR, 0o600)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError:
+        os.close(fd)
+        raise BenchError("run lock held by another coordinator", code=4)
+    return fd
+
+
+def _load_attempts(run_dir):
+    adir = os.path.join(run_dir, "attempts")
+    records = []
+    corrupt = 0
+    if os.path.isdir(adir):
+        for f in sorted(os.listdir(adir)):
+            if not f.endswith(".json"):
+                continue
+            try:
+                records.append(_load_json(os.path.join(adir, f)))
+            except Exception:
+                corrupt += 1
+    return records, corrupt
+
+
+def _latest_run(base):
+    if not os.path.isdir(base):
+        return None
+    runs = [d for d in sorted(os.listdir(base)) if os.path.isdir(os.path.join(base, d))]
+    return runs[-1] if runs else None
+
+
+def do_run(ctx, planned, resume_run_id=None):
+    data = ctx["manifest"]
+    by_id = {t["id"]: t for t in data["tasks"]}
+    base = ctx["state_root"]
+    if resume_run_id:
+        run_id = resume_run_id
+        run_dir = os.path.join(base, run_id)
+        if not os.path.isdir(run_dir):
+            raise BenchError("run not found: " + run_id, code=1)
+        lock_fd = _run_lock(run_dir)
+        try:
+            meta_path = os.path.join(run_dir, "run.json")
+            meta = _load_json(meta_path)
+            planned_saved = meta.get("planned") or planned
+            return _execute_planned(ctx, meta, planned_saved, run_dir, resume=True)
+        finally:
+            os.close(lock_fd)
+    run_id = ctx.get("run_id") or ("run-" + datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ") + "-" + str(os.getpid()))
+    run_dir = os.path.join(base, run_id)
+    n = 2
+    while os.path.exists(run_dir):
+        run_id = run_id + "-" + str(n)
+        run_dir = os.path.join(base, run_id)
+        n += 1
+    lock_fd = _run_lock(run_dir)
+    ctx["run_id"] = run_id
+    try:
+        meta = {
+            "schema_version": SCHEMA_VERSION,
+            "run_id": run_id,
+            "created_at": _now_iso(),
+            "benchmark_id": data.get("benchmark_id"),
+            "benchmark_version": data.get("benchmark_version"),
+            "protocol": data.get("protocol"),
+            "manifest_digest": ctx["manifest_digest"],
+            "corpus_digest": ctx["corpus_digest"],
+            "source_digest": ctx["source_digest"],
+            "seed": ctx["seed"],
+            "adapter": ctx["adapter"],
+            "evidence_kind": ctx["evidence_kind"],
+            "planned": planned,
+            "status": "running",
+        }
+        _atomic_write_json(os.path.join(run_dir, "run.json"), meta)
+        return _execute_planned(ctx, meta, planned, run_dir, resume=False)
+    finally:
+        os.close(lock_fd)
+
+
+def _execute_planned(ctx, meta, planned, run_dir, resume=False):
+    ctx["run_dir"] = run_dir
+    ctx["run_id"] = meta["run_id"]
+    by_id = {t["id"]: t for t in ctx["manifest"]["tasks"]}
+    existing, _corrupt = _load_attempts(run_dir)
+    done_keys = set()
+    for rec in existing:
+        if rec.get("status") in TERMINAL_STATUSES:
+            done_keys.add((rec.get("task_id"), rec.get("repetition")))
+    results = list(existing)
+    for entry in planned:
+        key = (entry["task_id"], entry["repetition"])
+        if key in done_keys:
+            continue
+        task = by_id[entry["task_id"]]
+        # uncertain handling: a crashed running attempt for this key stays uncertain
+        crashed = [r for r in existing if r.get("task_id") == key[0] and r.get("repetition") == key[1] and r.get("status") in ("running", "uncertain")]
+        if crashed and not ctx.get("retry_uncertain"):
+            for rec in crashed:
+                rec["status"] = "uncertain"
+                rec["failure_category"] = "interrupted_needs_reconciliation"
+                _atomic_write_json(os.path.join(run_dir, "attempts", rec["attempt_id"] + ".json"), rec)
+            continue
+        seq = 1
+        if crashed:
+            seq = max(int(r.get("attempt_seq") or 1) for r in crashed) + 1
+        rec = execute_attempt(ctx, task, entry, seq)
+        results.append(rec)
+    meta["status"] = "completed"
+    meta["finished_at"] = _now_iso()
+    _atomic_write_json(os.path.join(run_dir, "run.json"), meta)
+    return meta, results
+
+
+def aggregate(records):
+    # Pure aggregation; fixture/live/remote never mixed by caller grouping.
+    tasks = {}
+    for r in records:
+        tid = r.get("task_id") or "?"
+        g = tasks.setdefault(tid, {"attempted": 0, "succeeded": 0, "failed": 0, "timed_out": 0,
+                                   "cancelled": 0, "blocked": 0, "invalid": 0, "uncertain": 0,
+                                   "success_durations": [], "failure_durations": [], "interventions": 0,
+                                   "tokens_observed": 0, "cost_observed": 0, "categories": {}})
+        g["attempted"] += 1
+        st = r.get("status")
+        if st in g:
+            g[st] += 1
+        cat = r.get("failure_category")
+        if cat:
+            g["categories"][cat] = g["categories"].get(cat, 0) + 1
+        dur = _num(r.get("duration_s"))
+        if dur is not None:
+            if st == "succeeded":
+                g["success_durations"].append(float(dur))
+            elif st in ("failed", "timed_out"):
+                g["failure_durations"].append(float(dur))
+        iv = r.get("interventions")
+        if isinstance(iv, int):
+            g["interventions"] += iv
+        if r.get("tokens") is not None:
+            g["tokens_observed"] += 1
+        if r.get("cost_usd") is not None:
+            g["cost_observed"] += 1
+    def _median(xs):
+        if not xs:
+            return None
+        ys = sorted(xs)
+        n = len(ys)
+        return ys[n // 2] if n % 2 else (ys[n // 2 - 1] + ys[n // 2]) / 2.0
+    out = {}
+    for tid in sorted(tasks):
+        g = tasks[tid]
+        eligible = g["succeeded"] + g["failed"] + g["timed_out"] + g["cancelled"]
+        out[tid] = {
+            "attempted": g["attempted"], "eligible": eligible,
+            "succeeded": g["succeeded"], "failed": g["failed"], "timed_out": g["timed_out"],
+            "cancelled": g["cancelled"], "blocked": g["blocked"], "invalid": g["invalid"], "uncertain": g["uncertain"],
+            "success_rate": (round(g["succeeded"] / eligible, 4) if eligible else None),
+            "median_success_s": _median(g["success_durations"]),
+            "median_failure_s": _median(g["failure_durations"]),
+            "success_durations_s": sorted(g["success_durations"]),
+            "interventions": g["interventions"],
+            "tokens_observed": g["tokens_observed"], "cost_observed": g["cost_observed"],
+            "categories": g["categories"],
+        }
+    return out
+
+
+def compare_runs(base_records, cand_records, base_meta, cand_meta):
+    def paired(records):
+        d = {}
+        for r in records:
+            if r.get("status") == "succeeded" and _num(r.get("duration_s")) is not None:
+                d[(r.get("task_id"), r.get("repetition"))] = float(r["duration_s"])
+        return d
+    bp = paired(base_records)
+    cp = paired(cand_records)
+    keys = sorted(set(bp) & set(cp))
+    ratios = []
+    for k in keys:
+        if cp[k] > 0:
+            ratios.append(bp[k] / cp[k])
+    def _median(xs):
+        if not xs:
+            return None
+        ys = sorted(xs)
+        n = len(ys)
+        return ys[n // 2] if n % 2 else (ys[n // 2 - 1] + ys[n // 2]) / 2.0
+    bmed = _median([bp[k] for k in keys])
+    cmed = _median([cp[k] for k in keys])
+    speedup = (round(bmed / cmed, 4) if bmed is not None and cmed not in (None, 0) else None)
+    reduction = (round((bmed - cmed) / bmed * 100.0, 2) if bmed not in (None, 0) and cmed is not None else None)
+    matched_corpus = (base_meta or {}).get("corpus_digest") == (cand_meta or {}).get("corpus_digest")
+    matched_manifest = (base_meta or {}).get("manifest_digest") == (cand_meta or {}).get("manifest_digest")
+    return {
+        "comparability": {"matched_corpus": matched_corpus, "matched_manifest": matched_manifest,
+                          "label": "controlled" if (matched_corpus and matched_manifest) else "exploratory (mismatched identity)"},
+        "matched_pairs": len(keys),
+        "baseline_median_success_s": bmed,
+        "candidate_median_success_s": cmed,
+        "speedup": speedup,
+        "time_reduction_pct": reduction,
+        "paired_ratios": [round(x, 4) for x in ratios],
+        "baseline": aggregate(base_records),
+        "candidate": aggregate(cand_records),
+    }
+
+
+# ---------------- CLI ----------------
+
+def _parse_opts(args):
+    opts = {}
+    flags = set()
+    rest = []
+    BOOL = {"json", "shuffle", "keep-workspaces", "retry-uncertain", "purge-run", "all-runs"}
+    i = 0
+    while i < len(args):
+        a = args[i]
+        if a.startswith("--") and "=" in a:
+            k, v = a[2:].split("=", 1)
+            opts[k] = v
+            i += 1
+        elif a.startswith("--") and a[2:] in BOOL:
+            flags.add(a[2:])
+            i += 1
+        elif a.startswith("--") and i + 1 < len(args) and not args[i + 1].startswith("--"):
+            opts[a[2:]] = args[i + 1]
+            i += 2
+        elif a.startswith("--"):
+            flags.add(a[2:])
+            i += 1
+        else:
+            rest.append(a)
+            i += 1
+    return opts, flags, rest
+
+
+def _int_opt(opts, name, default):
+    try:
+        return int(opts.get(name, default))
+    except ValueError:
+        raise BenchError("--" + name + " must be an integer", code=2)
+
+
+def _emit(obj, as_json, text):
+    if as_json:
+        print(json.dumps(obj, indent=2, sort_keys=True))
+    else:
+        print(text)
+
+
+def _ctx(opts, args_adapter=None):
+    root = os.path.abspath(opts.get("root") or os.getcwd())
+    corpus = os.path.abspath(opts["corpus"]) if opts.get("corpus") else default_corpus()
+    data, mpath = load_manifest(corpus, opts.get("manifest"))
+    return {
+        "root": root,
+        "corpus": corpus,
+        "manifest": data,
+        "manifest_path": mpath,
+        "manifest_digest": file_digest(mpath),
+        "corpus_digest": corpus_digest(corpus),
+        "source_digest": file_digest(os.path.abspath(__file__)),
+        "state_root": state_base(root, opts.get("state-root")),
+        "seed": _int_opt(opts, "seed", int(data.get("seed") or 42)),
+        "adapter": args_adapter or opts.get("adapter", "solution"),
+        "evidence_kind": opts.get("kind") or ("live" if (args_adapter or opts.get("adapter")) == "live" else "fixture"),
+        "timeout_override": None,
+        "keep_workspaces": False,
+        "retry_uncertain": False,
+    }
+
+
+def main(argv):
+    if not argv or argv[0].startswith("--"):
+        if argv and argv[0] == "--version":
+            print("forge-bench " + BENCH_VERSION)
+            return 0
+        if argv and argv[0] in ("-h", "--help"):
+            print(__doc__)
+            return 0
+        return legacy_main([os.path.basename(__file__)] + argv)
+    cmd = argv[0]
+    opts, flags, rest = _parse_opts(argv[1:])
+    as_json = "json" in flags
+    try:
+        if cmd == "doctor":
+            root = os.path.abspath(opts.get("root") or os.getcwd())
+            corpus = os.path.abspath(opts["corpus"]) if opts.get("corpus") else default_corpus()
+            here = os.path.dirname(os.path.abspath(__file__))
+            siblings = {}
+            for name in ("forge-runtime", "forge-context", "forge-intelligence", "forge-verify", "forge-interact", "forge-bench"):
+                p = os.path.join(here, name)
+                siblings[name] = {"present": os.path.isfile(p)}
+            cpresent = os.path.isdir(corpus) and os.path.isfile(os.path.join(corpus, "manifest.json"))
+            out = {"tool": "forge-bench", "version": BENCH_VERSION, "schema_version": SCHEMA_VERSION,
+                   "corpus": corpus, "corpus_present": cpresent,
+                   "corpus_digest": corpus_digest(corpus) if cpresent else None,
+                   "state_root": state_base(root, opts.get("state-root")),
+                   "siblings": siblings, "python": sys.version.split()[0],
+                   "live_adapter": "NOT RUN (not enabled; authored routes only via forge-runtime)"}
+            if cpresent:
+                try:
+                    data, _mp = load_manifest(corpus, opts.get("manifest"))
+                    out["tasks"] = len(data["tasks"])
+                except BenchError as e:
+                    out["manifest_error"] = sanitize(str(e))
+            _emit(out, as_json, "forge-bench doctor\n  corpus: %s (present=%s tasks=%s)\n  state: %s" % (corpus, cpresent, out.get("tasks"), out["state_root"]))
+            return 0
+        if cmd == "list":
+            ctx = _ctx(opts)
+            rows = []
+            for t in ctx["manifest"]["tasks"]:
+                dig = task_digests(ctx["corpus"], t)
+                rows.append({"id": t["id"], "workload": t["workload"], "title": t["title"], "task_class": t["task_class"], "acceptance_policy": t["acceptance_policy"], "fixture_digest": dig["fixture_digest"][:12], "oracle_digest": dig["oracle_digest"][:12]})
+            _emit({"tasks": rows, "corpus_digest": ctx["corpus_digest"]}, as_json, "\n".join("%s %s %s" % (r["id"], r["workload"], r["title"]) for r in rows))
+            return 0
+        if cmd == "validate":
+            root = os.path.abspath(opts.get("root") or os.getcwd())
+            corpus = os.path.abspath(opts["corpus"]) if opts.get("corpus") else default_corpus()
+            mpath = opts.get("manifest") or os.path.join(corpus, "manifest.json")
+            if not os.path.isfile(mpath):
+                raise BenchError("manifest not found: " + mpath, code=2)
+            try:
+                data = _load_json(mpath)
+            except Exception as e:
+                print("manifest invalid: not JSON (" + type(e).__name__ + ")", file=sys.stderr)
+                return 2
+            errors = validate_manifest(data, corpus)
+            if errors:
+                for e in errors:
+                    print("manifest invalid: " + e, file=sys.stderr)
+                return 2
+            out = {"valid": True, "tasks": len(data["tasks"]), "corpus_digest": corpus_digest(corpus), "manifest_digest": file_digest(mpath)}
+            _emit(out, as_json, "manifest valid: %d tasks, corpus %s..." % (len(data["tasks"]), out["corpus_digest"][:12]))
+            return 0
+        if cmd == "plan":
+            ctx = _ctx(opts)
+            reps = _int_opt(opts, "repetitions", 1)
+            if not (1 <= reps <= 5):
+                raise BenchError("--repetitions must be in [1, 5]")
+            only = opts.get("tasks")
+            planned = build_plan(ctx["manifest"], reps, "shuffle" in flags, ctx["seed"], only.split(",") if only else None)
+            out = {"planned": planned, "count": len(planned), "seed": ctx["seed"], "adapter": ctx["adapter"], "evidence_kind": ctx["evidence_kind"], "note": "dry-run: no state created, no dispatch"}
+            _emit(out, as_json, "\n".join("plan %s rep%d (%s)" % (p["task_id"], p["repetition"], p["workload"]) for p in planned) or "no tasks planned")
+            return 0
+        if cmd in ("run", "resume"):
+            adapter = opts.get("adapter", "solution")
+            if adapter not in ADAPTERS:
+                raise BenchError("--adapter must be one of seed|solution|defective|live")
+            ctx = _ctx(opts, adapter)
+            if opts.get("timeout-s"):
+                ctx["timeout_override"] = float(opts["timeout-s"])
+            ctx["keep_workspaces"] = "keep-workspaces" in flags
+            ctx["retry_uncertain"] = "retry-uncertain" in flags
+            reps = _int_opt(opts, "repetitions", 1)
+            if not (1 <= reps <= 5):
+                raise BenchError("--repetitions must be in [1, 5]")
+            only = opts.get("tasks")
+            planned = build_plan(ctx["manifest"], reps, "shuffle" in flags, ctx["seed"], only.split(",") if only else None)
+            run_id_opt = opts.get("run")
+            if cmd == "resume" and not run_id_opt:
+                run_id_opt = _latest_run(ctx["state_root"])
+                if not run_id_opt:
+                    raise BenchError("no previous run to resume", code=1)
+            meta, records = do_run(ctx, planned, resume_run_id=run_id_opt)
+            summary = aggregate(records)
+            out = {"run_id": meta["run_id"], "status": meta["status"], "attempts": len(records), "by_task": summary}
+            _emit(out, as_json, "run %s status=%s attempts=%d" % (meta["run_id"], meta["status"], len(records)))
+            return 0
+        if cmd == "status":
+            root = os.path.abspath(opts.get("root") or os.getcwd())
+            base = state_base(root, opts.get("state-root"))
+            run_id = opts.get("run") or _latest_run(base)
+            if not run_id:
+                _emit({"runs": []}, as_json, "no benchmark runs found")
+                return 0
+            run_dir = os.path.join(base, run_id)
+            if not os.path.isdir(run_dir):
+                raise BenchError("run not found: " + run_id, code=1)
+            records, corrupt = _load_attempts(run_dir)
+            meta = _load_json(os.path.join(run_dir, "run.json")) if os.path.isfile(os.path.join(run_dir, "run.json")) else {}
+            out = {"run_id": run_id, "meta": meta, "attempts": len(records), "corrupt_records": corrupt, "by_task": aggregate(records)}
+            _emit(out, as_json, "run %s attempts=%d corrupt=%d" % (run_id, len(records), corrupt))
+            return 0
+        if cmd == "report":
+            root = os.path.abspath(opts.get("root") or os.getcwd())
+            base = state_base(root, opts.get("state-root"))
+            run_ids = []
+            if "all-runs" in flags:
+                if os.path.isdir(base):
+                    run_ids = sorted(d for d in os.listdir(base) if os.path.isdir(os.path.join(base, d)))
+            elif opts.get("run"):
+                run_ids = [opts["run"]]
+            else:
+                latest = _latest_run(base)
+                run_ids = [latest] if latest else []
+            by_kind = {}
+            corrupt_total = 0
+            for rid in run_ids:
+                records, corrupt = _load_attempts(os.path.join(base, rid))
+                corrupt_total += corrupt
+                kinds = {}
+                for r in records:
+                    kinds.setdefault(r.get("evidence_kind") or "fixture", []).append(r)
+                for kind, recs in kinds.items():
+                    by_kind.setdefault(kind, []).extend(recs)
+            out = {"runs": run_ids, "corrupt_records": corrupt_total, "by_kind": {k: aggregate(v) for k, v in by_kind.items()}}
+            _emit(out, as_json, "report runs=%s corrupt=%d kinds=%s" % (",".join(run_ids) or "none", corrupt_total, ",".join(sorted(by_kind)) or "none"))
+            return 0
+        if cmd == "compare":
+            root = os.path.abspath(opts.get("root") or os.getcwd())
+            base = state_base(root, opts.get("state-root"))
+            brid = opts.get("baseline") or (rest[0] if rest else "")
+            crid = opts.get("candidate") or (rest[1] if len(rest) > 1 else "")
+            if not brid or not crid:
+                raise BenchError("compare requires --baseline RUN --candidate RUN")
+            def _load_run(rid):
+                rd = os.path.join(base, rid)
+                if not os.path.isdir(rd):
+                    raise BenchError("run not found: " + rid, code=1)
+                meta = _load_json(os.path.join(rd, "run.json")) if os.path.isfile(os.path.join(rd, "run.json")) else {}
+                records, corrupt = _load_attempts(rd)
+                return meta, records, corrupt
+            bmeta, brecs, bcor = _load_run(brid)
+            cmeta, crecs, ccor = _load_run(crid)
+            out = compare_runs(brecs, crecs, bmeta, cmeta)
+            out["baseline_run"] = brid
+            out["candidate_run"] = crid
+            out["corrupt_records"] = bcor + ccor
+            _emit(out, as_json, "compare baseline=%s candidate=%s pairs=%d speedup=%s label=%s" % (brid, crid, out["matched_pairs"], out["speedup"], out["comparability"]["label"]))
+            return 0
+        if cmd == "export":
+            root = os.path.abspath(opts.get("root") or os.getcwd())
+            base = state_base(root, opts.get("state-root"))
+            run_id = opts.get("run") or _latest_run(base)
+            if not run_id:
+                raise BenchError("no run to export", code=1)
+            records, corrupt = _load_attempts(os.path.join(base, run_id))
+            out = {"run_id": run_id, "corrupt_records": corrupt, "by_kind": {"all": aggregate(records)}, "attempts": [{k: v for k, v in r.items() if k != "workspace_rel"} for r in records]}
+            dest = opts.get("out") or "benchmark-export.json"
+            _atomic_write_json(os.path.abspath(dest), out)
+            print("exported %d attempts to %s" % (len(records), sanitize(dest)))
+            return 0
+        if cmd == "audit":
+            root = os.path.abspath(opts.get("root") or os.getcwd())
+            corpus = os.path.abspath(opts["corpus"]) if opts.get("corpus") else default_corpus()
+            ctx = _ctx(opts)
+            base = ctx["state_root"]
+            run_id = opts.get("run") or _latest_run(base)
+            if not run_id:
+                raise BenchError("no run to audit", code=1)
+            run_dir = os.path.join(base, run_id)
+            records, corrupt = _load_attempts(run_dir)
+            drift = []
+            now_corpus = corpus_digest(corpus)
+            for r in records:
+                task = None
+                for t in ctx["manifest"]["tasks"]:
+                    if t["id"] == r.get("task_id"):
+                        task = t
+                        break
+                if task is None:
+                    drift.append({"attempt_id": r.get("attempt_id"), "issue": "unknown_task"})
+                    continue
+                dig = task_digests(corpus, task)
+                if dig["oracle_digest"] != r.get("oracle_digest"):
+                    drift.append({"attempt_id": r.get("attempt_id"), "issue": "oracle_drift"})
+                if dig["fixture_digest"] != r.get("fixture_digest"):
+                    drift.append({"attempt_id": r.get("attempt_id"), "issue": "fixture_drift"})
+            meta = _load_json(os.path.join(run_dir, "run.json")) if os.path.isfile(os.path.join(run_dir, "run.json")) else {}
+            corpus_drift = (meta.get("corpus_digest") != now_corpus)
+            out = {"run_id": run_id, "corrupt_records": corrupt, "corpus_drift": corpus_drift, "drift": drift, "attempts": len(records)}
+            _emit(out, as_json, "audit run=%s attempts=%d corrupt=%d corpus_drift=%s drift=%d" % (run_id, len(records), corrupt, corpus_drift, len(drift)))
+            return 3 if (corrupt or drift or corpus_drift) else 0
+        if cmd == "prune":
+            root = os.path.abspath(opts.get("root") or os.getcwd())
+            base = state_base(root, opts.get("state-root"))
+            freed = 0
+            removed = []
+            def _dir_bytes(p):
+                s = 0
+                for dp, _dn, fns in os.walk(p):
+                    for f in fns:
+                        try:
+                            s += os.path.getsize(os.path.join(dp, f))
+                        except OSError:
+                            pass
+                return s
+            targets = []
+            if opts.get("run"):
+                targets = [opts["run"]]
+            elif opts.get("older-than-days"):
+                days = float(opts["older-than-days"])
+                if os.path.isdir(base):
+                    for d in sorted(os.listdir(base)):
+                        rd = os.path.join(base, d)
+                        if os.path.isdir(rd) and (time.time() - os.path.getmtime(rd)) > days * 86400:
+                            targets.append(d)
+            else:
+                raise BenchError("prune requires --run ID or --older-than-days N")
+            for rid in targets:
+                rd = os.path.realpath(os.path.join(base, rid))
+                if os.path.commonpath([rd, os.path.realpath(base)]) != os.path.realpath(base):
+                    raise BenchError("refusing to prune outside state root: " + rid, code=3)
+                if not os.path.isdir(rd):
+                    continue
+                freed += _dir_bytes(rd)
+                shutil.rmtree(rd)
+                removed.append(rid)
+            out = {"removed_runs": removed, "freed_bytes": freed}
+            _emit(out, as_json, "pruned runs=%s freed=%d bytes" % (",".join(removed) or "none", freed))
+            return 0
+        print("forge-bench: unknown command: " + cmd, file=sys.stderr)
+        return 2
+    except BenchError as e:
+        print("forge-bench: " + str(e), file=sys.stderr)
+        return e.code
+    except BrokenPipeError:
+        return 0
+
+
 if __name__ == "__main__":
-    sys.exit(main(sys.argv))
+    sys.exit(main(sys.argv[1:]))

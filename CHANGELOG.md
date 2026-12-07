@@ -2,6 +2,28 @@
 
 All notable changes to FORGE. Format: Keep a Changelog; Versioning: SemVer.
 
+## [0.5.0-alpha.1] - 2026-12-07
+
+FORGE benchmark engine: manifest-driven B01-B12 corpus with positive/
+negative oracles, fixture runner with evidence-separated metrics,
+report/compare/audit, and the frozen benchmark protocol
+(docs/benchmark.md, docs/adr-benchmark.md). Legacy deterministic/
+model modes over B01-B05 are preserved. Live competitive
+comparison was quota-blocked at qualification time; fixture results
+measure the harness only, never agent performance.
+
+### Added
+- forge-bench subcommands: doctor/list/validate/plan/run/status/
+  resume/report/compare/export/audit/prune with strict manifest
+  validation, atomic checkpoints, and bounded sanitized evidence.
+- Corpus B06-B12 (refactor, validation, context-heavy, security,
+  interruption idempotency, false-DONE integrity, integrated slice)
+  with solution/defective overlays proving oracle discrimination.
+
+### Known limitations
+- Live FORGE-vs-Build comparison NOT RUN (free quota unavailable);
+  no comparative superiority is claimed.
+
 ## [0.4.0-alpha.2] - 2026-12-07
 
 FORGE interaction engine: bounded read-mostly terminal projection

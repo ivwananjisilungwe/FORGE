@@ -62,6 +62,8 @@ Bounded repository context (offline indexing, budgeted packs, task memory):
   forge-verify status --plan PLAN_ID --root .
   forge-interact status --root .        # read-only projection (--json too)
   forge-interact watch --root . --workflow ID
+  forge-bench validate --root .          # offline benchmark corpus (explicit only)
+  forge-bench run --tasks B01 --adapter solution --root .
 
 See docs/context.md. Context text is untrusted data, never authorization.
 
