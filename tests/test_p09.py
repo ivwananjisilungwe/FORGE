@@ -270,6 +270,44 @@ class TestFacade(FacadeCase):
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertTrue(r.stdout.startswith("forge "))
 
+    def test_d10_config_preview_redaction_and_ownership(self):
+        # lifecycle dry-run is a preview: it writes nothing, creates no state,
+        # and does not touch user-owned files in the destination.
+        dest = os.path.join(self.td, "cfg")
+        os.makedirs(os.path.join(dest, "agents"))
+        user_agent = os.path.join(dest, "agents", "user.md")
+        with open(user_agent, "w") as fh:
+            fh.write("my agent\n")
+        with open(os.path.join(dest, "opencode.json"), "w") as fh:
+            fh.write("{\"default_agent\": \"user\"}\n")
+        r = self.forge("lifecycle", "--mode", "global", "--dest", dest, "--json")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertFalse(os.path.exists(os.path.join(dest, ".forge", "manifest.json")),
+                         "dry-run must not create a manifest")
+        self.assertEqual(open(user_agent).read(), "my agent\n")
+        self.assertEqual(open(os.path.join(dest, "opencode.json")).read(),
+                         "{\"default_agent\": \"user\"}\n")
+        self.assertFalse(os.path.exists(os.path.join(self.td, "xdg-state")))
+        # diagnose preview shows categories and writes nothing; a real bundle
+        # redacts the canary and never contains home paths.
+        env_extra = {"FORGE_CANARY": CANARY}
+        preview_dir = os.path.join(self.td, "preview")
+        r = self.forge("diagnose", "--preview", "--out", preview_dir, env_extra=env_extra)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertFalse(os.path.exists(preview_dir))
+        r = self.forge("diagnose", "--out", os.path.join(self.td, "bundle"), env_extra=env_extra)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        files = os.listdir(os.path.join(self.td, "bundle"))
+        self.assertEqual(len(files), 1)
+        data = open(os.path.join(self.td, "bundle", files[0])).read()
+        self.assertNotIn(CANARY, data)
+        self.assertNotIn("/home/", data)
+        bundle = json.loads(data)
+        self.assertIn("credentials", " ".join(bundle["excludes"]))
+        self.assertIn("source_code", " ".join(bundle["excludes"]))
+        # ownership: dry-run preview never removes or replaces a user file
+        self.assertEqual(open(user_agent).read(), "my agent\n")
+
     def test_d12_docs_commands_consistency(self):
         doc = open(os.path.join(ROOT, "docs", "developer-experience.md"), encoding="utf-8").read()
         for cmd in ("doctor", "readiness", "inventory", "project", "status", "summary",
