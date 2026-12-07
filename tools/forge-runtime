@@ -1013,8 +1013,10 @@ class Runtime:
                 self._propagate_blocks()
                 for task in self.plan["tasks"]:
                     t = st["tasks"][task["id"]]
-                    if t["status"] == "blocked" and all(
-                            st["tasks"][d]["status"] == "succeeded" for d in task["depends_on"]):
+                    if (t["status"] == "blocked" and task["depends_on"]
+                            and t.get("last_category") != "uncertain_side_effect"
+                            and all(st["tasks"][d]["status"] == "succeeded"
+                                    for d in task["depends_on"])):
                         self._transition(task["id"], "ready", detail="prerequisites now succeeded")
                 # fail-fast: cancel everything not running
                 if limits.get("fail_fast"):

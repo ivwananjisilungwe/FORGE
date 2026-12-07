@@ -271,6 +271,22 @@ class TestRecovery(RuntimeCase):
             time.sleep(0.2)
         return False
 
+    def _wait_running(self, task_id, timeout=30):
+        ev = os.path.join(self.state, "wf-test", "events.jsonl")
+        deadline = time.time() + timeout
+        while time.time() < deadline:
+            if os.path.isfile(ev):
+                with open(ev, encoding="utf-8") as fh:
+                    for line in fh:
+                        try:
+                            rec = json.loads(line)
+                        except ValueError:
+                            continue
+                        if rec.get("task_id") == task_id and rec.get("to") == "running":
+                            return True
+            time.sleep(0.2)
+        return False
+
     def test_resume_completed_not_repeated(self):
         inc = base_task("inc", action={"kind": "increment", "path": "count.txt"})
         slp = base_task("slp", depends_on=["inc"], idempotent=True,
@@ -278,7 +294,7 @@ class TestRecovery(RuntimeCase):
                         scope={"read_only": True, "read_paths": [], "write_paths": []})
         p = plan([inc, slp])
         proc = self._spawn_run(p)
-        self.assertTrue(self._wait_event('"task_id": "slp"'))
+        self.assertTrue(self._wait_running("slp"))
         proc.send_signal(signal.SIGKILL)
         proc.wait(timeout=30)
         path = os.path.join(self.td, "plan.json")
@@ -289,11 +305,15 @@ class TestRecovery(RuntimeCase):
         self.assertEqual(self.load_state()["status"], "succeeded")
 
     def test_uncertain_nonidempotent_blocked_then_confirmed(self):
-        inc = base_task("inc", action={"kind": "increment_sleep", "path": "count.txt", "seconds": 8})
+        inc = base_task("inc", action={"kind": "increment_sleep", "path": "count.txt", "seconds": 30})
         p = plan([inc])
         proc = self._spawn_run(p)
-        self.assertTrue(self._wait_event('"task_id": "inc"'))
-        time.sleep(0.5)
+        self.assertTrue(self._wait_running("inc"))
+        # ensure the increment side effect happened before the kill
+        deadline = time.time() + 10
+        while time.time() < deadline and not os.path.isfile(os.path.join(self.ws, "count.txt")):
+            time.sleep(0.1)
+        self.assertTrue(os.path.isfile(os.path.join(self.ws, "count.txt")))
         proc.send_signal(signal.SIGKILL)
         proc.wait(timeout=30)
         path = os.path.join(self.td, "plan.json")

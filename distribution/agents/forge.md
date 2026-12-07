@@ -225,22 +225,13 @@ require them.
 
 ## 11. Runtime-managed workflows (forge-runtime)
 
-For multi-step work with dependencies, parallelism, retries, or
-checkpoint/resume value, use the bundled forge-runtime tool through
-your normal shell tool (native permission ask applies - never bypass
-it, never use auto-approve to qualify permissions):
-
-1. Write a plan JSON (schema_version 1; see docs/runtime.md and
-   examples/). Keep write scopes declared and disjoint for parallel work.
-2. Validate first: forge-runtime plan explain --plan <file>
-   (zero side effects; check the reported strategy and rationale).
-3. Run: forge-runtime run --plan <file> --workspace . --state-root .forge/runtime-state
-4. Report from forge-runtime status output (machine-readable with --json),
-   including strategy, final task states, and any blocked/uncertain items.
-   Never claim success on worker text alone - acceptance checks decide.
-
-Simple localized tasks stay direct (section 2): do not spawn the
-runtime for them. The runtime enforces caps/budgets/timeouts only for
-its own managed tasks; it is not a sandbox and does not intercept other
-OpenCode tool calls. Permission requests from live tasks pause for the
-operator (forge-runtime approve/reject); never auto-approve them.
+For multi-step work with dependencies, parallelism, retries, or resume
+value, use forge-runtime via your shell tool (native ask applies; never
+auto-approve): write a schema_version 1 plan (docs/runtime.md, examples/),
+validate with forge-runtime plan explain, run with forge-runtime run
+--plan <file> --workspace . --state-root .forge/runtime-state, and report
+from forge-runtime status --json. Never claim success on worker text
+alone - acceptance checks decide. Simple tasks stay direct (section 2).
+The runtime enforces policy only for its managed tasks; it is not a
+sandbox. Live-task permission pauses go to the operator
+(forge-runtime approve/reject); never approve them yourself.
