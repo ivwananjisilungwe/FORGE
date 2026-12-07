@@ -1,0 +1,1147 @@
+#!/usr/bin/env python3
+"""forge-verify - evidence-bound verification for FORGE.
+
+Validates typed verification plans against an operator-owned check
+policy, executes bounded checks (argv form, no shell), records
+redacted digest-bound evidence, and evaluates requirement gates.
+Worker prose never counts as evidence. Not a sandbox: authorized
+test templates still execute repository code by operator decision.
+
+Exit codes: 0 all mandatory PASS, 1 some FAIL, 2 usage/validation,
+3 corrupt/stale state or policy refusal, 4 lock conflict,
+5 blocked/not-run mandatory evidence missing.
+"""
+import fcntl
+import hashlib
+import json
+import os
+import posixpath
+import re
+import shutil
+import subprocess
+import sys
+import threading
+import time
+
+SCHEMA_VERSION = 1
+POLICY_VERSION = 1
+MAX_CHECKS = 200
+MAX_REQUIREMENTS = 100
+MAX_PLAN_BYTES = 262144
+MAX_OUTPUT_BYTES = 65536
+MAX_ATTEMPTS_KEEP = 20
+STATE_SOFT_CAP_BYTES = 67108864
+SNAPSHOT_MAX_FILES = 1000
+SNAPSHOT_MAX_BYTES = 10485760
+ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$")
+CHECK_KINDS = {"exists", "digest", "content_contains", "command",
+               "test_report", "negative", "archive", "remote_ci",
+               "runtime_acceptance", "pack_fresh"}
+EVIDENCE_KINDS = {"fixture", "offline", "live", "remote", "operator"}
+CHECK_STATUSES = {"pass", "fail", "blocked", "not_run", "skipped", "stale"}
+PLAN_KEYS = {"schema_version", "plan_id", "title", "requirements", "checks"}
+REQ_KEYS = {"id", "checks", "logic", "mandatory", "evidence_kind"}
+CHECK_KEYS = {"id", "kind", "depends_on", "mandatory", "timeout_s", "path",
+              "expect", "sha256", "needle", "negate", "template", "args",
+              "min_tests", "workflow", "sha", "fixture_file", "state_root",
+              "workflow_id", "task_ids", "pack", "writes"}
+POLICY_KEYS = {"schema_version", "templates"}
+TEMPLATE_KEYS = {"id", "argv", "env_allow", "writes_project"}
+ARG_RE = re.compile(r"^[A-Za-z0-9_@%+=:,./-]+$")
+SECRET_PATTERNS = [
+    re.compile(r"-----BEGIN [A-Z ]*PRIVATE KEY-----"),
+    re.compile(r"" + "AK" + r"IA[0-9A-Z]{16}"),
+    re.compile(r"" + "g" + r"hp_[A-Za-z0-9]{20,}"),
+    re.compile(r"" + "github" + r"_pat_[A-Za-z0-9_]{20,}"),
+    re.compile(r"\bsk-[A-Za-z0-9]{20,}\b"),
+]
+
+
+class VerifyError(Exception):
+    def __init__(self, message, code=2):
+        super().__init__(message)
+        self.code = code
+
+
+def _is_int(v):
+    return isinstance(v, int) and not isinstance(v, bool)
+
+
+def _check_keys(obj, allowed, where):
+    unknown = set(obj.keys()) - allowed
+    if unknown:
+        raise VerifyError(where + ": unknown field(s): " + ", ".join(sorted(unknown)))
+
+
+def _rel_path(p, where):
+    if not isinstance(p, str) or not p or len(p) > 512:
+        raise VerifyError(where + ": invalid path")
+    if p.startswith("/") or "\\" in p or "\x00" in p:
+        raise VerifyError(where + ": path must be workspace-relative")
+    norm = posixpath.normpath(p)
+    if norm in (".", "..") or norm.startswith("../") or norm.startswith("/"):
+        raise VerifyError(where + ": path traversal rejected")
+    return norm
+
+
+def builtin_policy():
+    return {"schema_version": SCHEMA_VERSION, "templates": [
+        {"id": "git-status", "argv": ["git", "status", "--porcelain"],
+         "env_allow": ["PATH"], "writes_project": False},
+        {"id": "git-diff-check", "argv": ["git", "diff", "--check"],
+         "env_allow": ["PATH"], "writes_project": False},
+        {"id": "python-tests", "argv": ["python3", "-m", "unittest", "discover", "-s", "tests"],
+         "env_allow": ["PATH", "HOME", "XDG_STATE_HOME", "XDG_DATA_HOME", "XDG_CACHE_HOME",
+                       "PYTHONPATH", "FORGE_LIVE_ACP", "FORGE_OPENCODE_CLI"],
+         "writes_project": False},
+        {"id": "forge-validate", "argv": ["./tools/forge-validate", "distribution"],
+         "env_allow": ["PATH"], "writes_project": False},
+        {"id": "forge-doctor", "argv": ["./tools/forge-doctor"],
+         "env_allow": ["PATH", "HOME", "XDG_CONFIG_HOME", "XDG_DATA_HOME"],
+         "writes_project": False},
+        {"id": "forge-bench", "argv": ["./tools/forge-bench", "--mode", "deterministic"],
+         "env_allow": ["PATH"], "writes_project": False},
+    ]}
+
+
+def validate_policy(pol):
+    if not isinstance(pol, dict):
+        raise VerifyError("policy must be an object")
+    _check_keys(pol, POLICY_KEYS, "policy")
+    if pol.get("schema_version") != SCHEMA_VERSION:
+        raise VerifyError("unsupported policy schema_version")
+    templates = pol.get("templates")
+    if not isinstance(templates, list) or len(templates) > 100:
+        raise VerifyError("policy.templates must be a list of <=100")
+    seen = set()
+    for i, t in enumerate(templates):
+        where = "templates[%d]" % i
+        if not isinstance(t, dict):
+            raise VerifyError(where + ": must be an object")
+        _check_keys(t, TEMPLATE_KEYS, where)
+        tid = t.get("id")
+        if not isinstance(tid, str) or not ID_RE.match(tid):
+            raise VerifyError(where + ": id invalid")
+        if tid in seen:
+            raise VerifyError(where + ": duplicate template id")
+        seen.add(tid)
+        argv = t.get("argv")
+        if (not isinstance(argv, list) or not (1 <= len(argv) <= 32)
+                or not all(isinstance(a, str) and a and len(a) <= 512 for a in argv)):
+            raise VerifyError(where + ": argv invalid")
+        for a in argv:
+            if any(ord(c) < 32 for c in a) or "\n" in a:
+                raise VerifyError(where + ": argv contains control characters")
+        env_allow = t.get("env_allow", ["PATH"])
+        if not isinstance(env_allow, list) or not all(
+                isinstance(e, str) and re.match(r"^[A-Z_][A-Z0-9_]*$", e) for e in env_allow):
+            raise VerifyError(where + ": env_allow invalid")
+        if not isinstance(t.get("writes_project", False), bool):
+            raise VerifyError(where + ": writes_project must be boolean")
+    return pol
+
+
+def load_policy(policy_path=None):
+    pol = builtin_policy()
+    if policy_path:
+        try:
+            with open(policy_path, encoding="utf-8") as fh:
+                user = json.load(fh)
+        except Exception as e:
+            raise VerifyError("policy unreadable/corrupt: " + type(e).__name__, code=3)
+        validate_policy(user)
+        merged = {t["id"]: t for t in pol["templates"]}
+        for t in user["templates"]:
+            merged[t["id"]] = t
+        pol = {"schema_version": SCHEMA_VERSION,
+               "templates": [merged[k] for k in sorted(merged)]}
+    validate_policy(pol)
+    return pol
+
+
+def policy_fingerprint(pol):
+    return hashlib.sha256(json.dumps(pol, sort_keys=True).encode("utf-8")).hexdigest()[:16]
+
+
+def validate_plan(plan):
+    if not isinstance(plan, dict):
+        raise VerifyError("plan must be an object")
+    _check_keys(plan, PLAN_KEYS, "plan")
+    if plan.get("schema_version") != SCHEMA_VERSION:
+        raise VerifyError("unsupported plan schema_version")
+    pid = plan.get("plan_id")
+    if not isinstance(pid, str) or not ID_RE.match(pid):
+        raise VerifyError("plan_id invalid")
+    if not isinstance(plan.get("title", ""), str) or len(plan.get("title", "")) > 200:
+        raise VerifyError("title invalid")
+    checks = plan.get("checks")
+    if not isinstance(checks, list) or not (1 <= len(checks) <= MAX_CHECKS):
+        raise VerifyError("checks must be a list of 1..200")
+    seen = set()
+    for i, c in enumerate(checks):
+        where = "checks[%d]" % i
+        if not isinstance(c, dict):
+            raise VerifyError(where + ": must be an object")
+        _check_keys(c, CHECK_KEYS, where)
+        cid = c.get("id")
+        if not isinstance(cid, str) or not ID_RE.match(cid):
+            raise VerifyError(where + ": id invalid")
+        if cid in seen:
+            raise VerifyError(where + ": duplicate check id " + cid)
+        seen.add(cid)
+        kind = c.get("kind")
+        if kind not in CHECK_KINDS:
+            raise VerifyError(where + ": unknown kind " + str(kind))
+        deps = c.get("depends_on") or []
+        if not isinstance(deps, list) or len(deps) > 50 or not all(isinstance(d, str) for d in deps):
+            raise VerifyError(where + ": depends_on invalid")
+        if cid in deps:
+            raise VerifyError(where + ": self-dependency")
+        if "mandatory" in c and not isinstance(c["mandatory"], bool):
+            raise VerifyError(where + ": mandatory must be boolean")
+        timeout_s = c.get("timeout_s", 120)
+        if not _is_int(timeout_s) and not isinstance(timeout_s, float):
+            raise VerifyError(where + ": timeout_s invalid")
+        if not (1 <= float(timeout_s) <= 3600):
+            raise VerifyError(where + ": timeout_s must be in [1, 3600]")
+        if kind in ("exists", "digest", "content_contains", "negative", "archive", "pack_fresh"):
+            need = "pack" if kind == "pack_fresh" else "path"
+            c[need] = _rel_path(c.get(need), where + "." + need)
+        if kind == "exists" and c.get("expect") not in ("file", "dir", "absent"):
+            raise VerifyError(where + ": expect must be file|dir|absent")
+        if kind == "digest":
+            sha = c.get("sha256")
+            if not isinstance(sha, str) or not re.match(r"^[0-9a-f]{64}$", sha):
+                raise VerifyError(where + ": sha256 must be 64 hex chars")
+        if kind == "content_contains":
+            needle = c.get("needle")
+            if not isinstance(needle, str) or not needle or len(needle) > 500 or "\n" in needle:
+                raise VerifyError(where + ": needle invalid")
+            if "negate" in c and not isinstance(c["negate"], bool):
+                raise VerifyError(where + ": negate must be boolean")
+        if kind in ("command", "test_report"):
+            if not isinstance(c.get("template"), str) or not ID_RE.match(c["template"]):
+                raise VerifyError(where + ": template invalid")
+            args = c.get("args") or []
+            if not isinstance(args, list) or len(args) > 32:
+                raise VerifyError(where + ": args invalid")
+            for a in args:
+                if not isinstance(a, str) or len(a) > 512 or not ARG_RE.match(a):
+                    raise VerifyError(where + ": arg rejected by policy charset: " + str(a)[:60])
+            if kind == "test_report":
+                mt = c.get("min_tests", 0)
+                if not _is_int(mt) or not (0 <= mt <= 1000000):
+                    raise VerifyError(where + ": min_tests invalid")
+        if kind == "remote_ci":
+            sha = c.get("sha")
+            if not isinstance(sha, str) or not re.match(r"^[0-9a-f]{40}$", sha):
+                raise VerifyError(where + ": sha must be 40 hex")
+            if not isinstance(c.get("workflow"), str) or not c["workflow"]:
+                raise VerifyError(where + ": workflow required")
+        if kind == "runtime_acceptance":
+            if not isinstance(c.get("state_root"), str) or not c["state_root"]:
+                raise VerifyError(where + ": state_root required")
+            c["state_root"] = _rel_path(c["state_root"], where + ".state_root")
+            if not isinstance(c.get("workflow_id"), str) or not ID_RE.match(c["workflow_id"]):
+                raise VerifyError(where + ": workflow_id invalid")
+            tids = c.get("task_ids") or []
+            if not isinstance(tids, list) or not all(isinstance(x, str) for x in tids):
+                raise VerifyError(where + ": task_ids invalid")
+        if kind == "archive":
+            sha = c.get("sha256")
+            if sha is not None and not re.match(r"^[0-9a-f]{64}$", str(sha)):
+                raise VerifyError(where + ": sha256 invalid")
+    ids = {c["id"] for c in checks}
+    for c in checks:
+        for d in c.get("depends_on") or []:
+            if d not in ids:
+                raise VerifyError("check " + c["id"] + ": unknown dependency " + d)
+    indeg = {c["id"]: len(c.get("depends_on") or []) for c in checks}
+    children = {}
+    for c in checks:
+        for d in c.get("depends_on") or []:
+            children.setdefault(d, []).append(c["id"])
+    q = [k for k, v in indeg.items() if v == 0]
+    seen_n = 0
+    while q:
+        x = q.pop()
+        seen_n += 1
+        for ch in children.get(x, []):
+            indeg[ch] -= 1
+            if indeg[ch] == 0:
+                q.append(ch)
+    if seen_n != len(checks):
+        raise VerifyError("check dependency cycle")
+    reqs = plan.get("requirements") or []
+    if not isinstance(reqs, list) or len(reqs) > MAX_REQUIREMENTS:
+        raise VerifyError("requirements must be a list of <=100")
+    seen_r = set()
+    for i, r in enumerate(reqs):
+        where = "requirements[%d]" % i
+        if not isinstance(r, dict):
+            raise VerifyError(where + ": must be an object")
+        _check_keys(r, REQ_KEYS, where)
+        rid = r.get("id")
+        if not isinstance(rid, str) or not ID_RE.match(rid):
+            raise VerifyError(where + ": id invalid")
+        if rid in seen_r:
+            raise VerifyError(where + ": duplicate requirement id")
+        seen_r.add(rid)
+        rchecks = r.get("checks")
+        if not isinstance(rchecks, list) or not rchecks or not all(isinstance(x, str) for x in rchecks):
+            raise VerifyError(where + ": checks must be non-empty list")
+        for x in rchecks:
+            if x not in ids:
+                raise VerifyError(where + ": unknown check " + x)
+        if r.get("logic", "all") not in ("all", "any"):
+            raise VerifyError(where + ": logic must be all|any")
+        if "mandatory" in r and not isinstance(r["mandatory"], bool):
+            raise VerifyError(where + ": mandatory must be boolean")
+        ek = r.get("evidence_kind", "offline")
+        if ek not in EVIDENCE_KINDS and ek != "any":
+            raise VerifyError(where + ": evidence_kind invalid")
+    return plan
+
+
+def plan_digest(plan):
+    return hashlib.sha256(json.dumps(plan, sort_keys=True).encode("utf-8")).hexdigest()[:16]
+
+
+
+
+
+
+# ---------------- snapshot ----------------
+
+def _git(root, args, timeout=30):
+    try:
+        r = subprocess.run(["git", "-C", root] + args, capture_output=True, timeout=timeout)
+    except Exception:
+        return None
+    if r.returncode != 0:
+        return None
+    return r.stdout[:8388608]
+
+
+def snapshot(root):
+    root_real = os.path.realpath(root)
+    head = None
+    dirty_digest = None
+    if os.path.exists(os.path.join(root_real, ".git")):
+        out = _git(root_real, ["rev-parse", "HEAD"])
+        head = out.decode("utf-8", "replace").strip() if out else None
+        st = _git(root_real, ["status", "--porcelain=v1", "-z"]) or b""
+        paths = []
+        for rec in st.split(b"\x00"):
+            if len(rec) > 3:
+                paths.append(rec[3:].decode("utf-8", "surrogateescape"))
+        h = hashlib.sha256()
+        total = 0
+        for rel in sorted(paths)[:SNAPSHOT_MAX_FILES]:
+            p = os.path.join(root_real, *rel.split("/"))
+            if os.path.islink(p) or not os.path.isfile(p):
+                h.update(rel.encode("utf-8", "surrogateescape") + b"\x00missing\x00")
+                continue
+            try:
+                with open(p, "rb") as fh:
+                    data = fh.read(SNAPSHOT_MAX_BYTES + 1)
+            except OSError:
+                continue
+            total += len(data)
+            if total > SNAPSHOT_MAX_BYTES:
+                h.update(b"\x00overflow\x00")
+                break
+            h.update(rel.encode("utf-8", "surrogateescape") + b"\x00" +
+                     hashlib.sha256(data).hexdigest().encode() + b"\x00")
+        dirty_digest = h.hexdigest()[:16]
+    return {"head": head, "dirty_digest": dirty_digest,
+            "captured_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())}
+
+
+def _safe_join(root_real, rel):
+    target = os.path.join(root_real, *rel.split("/"))
+    parent = os.path.realpath(os.path.dirname(target) or root_real)
+    if parent != root_real and not parent.startswith(root_real + os.sep):
+        raise VerifyError("path escapes workspace: " + str(rel)[:120], code=3)
+    return target
+
+
+def _redact(text, root_real=None):
+    out = text
+    redacted = False
+    for pat in SECRET_PATTERNS:
+        new = pat.sub("***REDACTED***", out)
+        if new != out:
+            redacted = True
+            out = new
+    if root_real:
+        cleaned = out.replace(root_real, "<root>")
+        if cleaned != out:
+            redacted = True
+            out = cleaned
+    return out, redacted
+
+
+def _bound(text, limit=MAX_OUTPUT_BYTES):
+    data = text.encode("utf-8", "replace")
+    if len(data) <= limit:
+        return text, False
+    return data[:limit].decode("utf-8", "ignore") + "\n[truncated]", True
+
+
+def project_id(root):
+    return hashlib.sha256(os.path.realpath(root).encode("utf-8")).hexdigest()[:16]
+
+
+def state_base(root, state_root=None):
+    if state_root:
+        return os.path.join(os.path.abspath(state_root), project_id(root))
+    xdg = os.environ.get("XDG_STATE_HOME")
+    base = os.path.join(xdg, "forge-verify") if xdg else os.path.join(
+        os.path.expanduser("~"), ".local", "state", "forge-verify")
+    return os.path.join(base, project_id(root))
+
+
+def _atomic_write_json(path, obj):
+    d = os.path.dirname(path)
+    os.makedirs(d, exist_ok=True)
+    tmp = path + ".tmp-" + str(os.getpid())
+    with open(tmp, "w", encoding="utf-8") as fh:
+        fh.write(json.dumps(obj))
+        fh.flush()
+        os.fsync(fh.fileno())
+    try:
+        os.chmod(tmp, 0o600)
+    except OSError:
+        pass
+    os.replace(tmp, path)
+
+
+def _dir_size(path):
+    total = 0
+    for dp, _dn, fs in os.walk(path):
+        for f in fs:
+            try:
+                total += os.path.getsize(os.path.join(dp, f))
+            except OSError:
+                pass
+    return total
+
+
+# ---------------- check execution ----------------
+
+class CheckResult:
+    def __init__(self, status, detail="", output=b"", truncated=False, redacted=False,
+                 exit_code=None, counts=None):
+        self.status = status
+        self.detail = detail[:500]
+        self.output = output
+        self.truncated = truncated
+        self.redacted = redacted
+        self.exit_code = exit_code
+        self.counts = counts
+
+
+def _run_argv(argv, cwd, env_allow, timeout_s, root_real):
+    import select as _sel
+    env = {}
+    for k in env_allow:
+        if k in os.environ:
+            env[k] = os.environ[k]
+    env.setdefault("PATH", "/usr/bin:/bin")
+    exe = argv[0]
+    if "/" in exe:
+        cand = os.path.join(root_real, exe)
+        try:
+            _safe_join(root_real, exe)
+        except VerifyError:
+            return None, "template executable escapes workspace: " + exe[:100]
+        if not os.path.isfile(cand):
+            return None, "template executable missing: " + exe[:100]
+        argv = [cand] + list(argv[1:])
+    try:
+        proc = subprocess.Popen(argv, cwd=cwd, env=env, shell=False,
+                                stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                                start_new_session=True)
+    except Exception as e:
+        return None, "spawn failed: " + type(e).__name__
+    try:
+        out_b, err_b = proc.communicate(timeout=float(timeout_s))
+        rc = proc.returncode
+        timed_out = False
+    except subprocess.TimeoutExpired:
+        timed_out = True
+        try:
+            os.killpg(os.getpgid(proc.pid), 9)
+        except Exception:
+            try:
+                proc.kill()
+            except Exception:
+                pass
+        out_b, err_b = proc.communicate()
+        rc = None
+    out_text = (out_b + err_b).decode("utf-8", "replace")
+    out_text, redacted = _redact(out_text, root_real)
+    bounded, truncated = _bound(out_text)
+    if timed_out:
+        return (bounded.encode("utf-8", "replace"), truncated, redacted, None), None
+    return (bounded.encode("utf-8", "replace"), truncated, redacted, rc), None
+
+
+def execute_check(check, root_real, policy, cancel_event=None):
+    kind = check["kind"]
+    timeout_s = float(check.get("timeout_s", 120))
+    try:
+        if kind == "exists":
+            target = _safe_join(root_real, check["path"])
+            if os.path.islink(target):
+                return CheckResult("fail", "symlink not accepted: " + check["path"])
+            expect = check.get("expect", "file")
+            if expect == "absent":
+                ok = not os.path.lexists(target)
+            elif expect == "dir":
+                ok = os.path.isdir(target)
+            else:
+                ok = os.path.isfile(target)
+            return CheckResult("pass" if ok else "fail", "exists:" + check["path"] + " expect=" + expect)
+        if kind == "negative":
+            target = _safe_join(root_real, check["path"])
+            ok = not os.path.lexists(target)
+            return CheckResult("pass" if ok else "fail", "negative absent: " + check["path"])
+        if kind == "digest":
+            target = _safe_join(root_real, check["path"])
+            if os.path.islink(target) or not os.path.isfile(target):
+                return CheckResult("fail", "digest target missing/not regular")
+            h = hashlib.sha256()
+            with open(target, "rb") as fh:
+                for chunk in iter(lambda: fh.read(65536), b""):
+                    h.update(chunk)
+            ok = h.hexdigest() == check["sha256"]
+            return CheckResult("pass" if ok else "fail", "digest match=" + str(ok))
+        if kind == "content_contains":
+            target = _safe_join(root_real, check["path"])
+            if os.path.islink(target) or not os.path.isfile(target):
+                return CheckResult("fail", "content target missing")
+            with open(target, "rb") as fh:
+                data = fh.read(1048576 + 1)
+            if len(data) > 1048576:
+                return CheckResult("blocked", "content_contains file exceeds 1MiB inspection cap")
+            text = data.decode("utf-8", "replace")
+            found = check["needle"] in text
+            ok = (not found) if check.get("negate") else found
+            return CheckResult("pass" if ok else "fail", "content_contains negated=" + str(bool(check.get("negate"))))
+        if kind == "archive":
+            return _check_archive(check, root_real)
+        if kind == "pack_fresh":
+            return _check_pack_fresh(check, root_real)
+        if kind == "runtime_acceptance":
+            return _check_runtime_acceptance(check, root_real)
+        if kind == "remote_ci":
+            return _check_remote_ci(check, root_real)
+        if kind in ("command", "test_report"):
+            tmpl = next((t for t in policy["templates"] if t["id"] == check["template"]), None)
+            if tmpl is None:
+                return CheckResult("blocked", "template not in trusted policy: " + check["template"])
+            argv = list(tmpl["argv"]) + list(check.get("args") or [])
+            got, err = _run_argv(argv, root_real, tmpl.get("env_allow", ["PATH"]), timeout_s, root_real)
+            if got is None:
+                return CheckResult("blocked", err or "spawn refused")
+            out_b, truncated, redacted, rc = got
+            out_text = out_b.decode("utf-8", "replace")
+            if rc is None:
+                return CheckResult("fail", "timeout after " + str(timeout_s) + "s", out_b, truncated, redacted)
+            if kind == "command":
+                ok = (rc == 0)
+                return CheckResult("pass" if ok else "fail", "command exit=" + str(rc), out_b, truncated, redacted, rc)
+            m = re.search(r"Ran (\d+) tests", out_text)
+            if m is None:
+                return CheckResult("fail", "no unittest summary parsed (counts=null)", out_b, truncated, redacted, rc,
+                                   counts={"total": None, "failures": None, "errors": None, "skipped": None})
+            total = int(m.group(1))
+            mf = re.search(r"failures=(\d+)", out_text)
+            me = re.search(r"errors=(\d+)", out_text)
+            ms = re.search(r"skipped=(\d+)", out_text)
+            failures = int(mf.group(1)) if mf else 0
+            errors = int(me.group(1)) if me else 0
+            skipped = int(ms.group(1)) if ms else 0
+            passed_ok = ("\nOK" in out_text) or out_text.rstrip().endswith("OK")
+            counts = {"total": total, "failures": failures, "errors": errors, "skipped": skipped}
+            ok = (rc == 0 and passed_ok and failures == 0 and errors == 0
+                  and skipped + failures + errors <= total and total >= int(check.get("min_tests", 0)))
+            if total == 0 and int(check.get("min_tests", 0)) > 0:
+                ok = False
+            return CheckResult("pass" if ok else "fail",
+                               "test_report total=%d failures=%d errors=%d skipped=%d" % (total, failures, errors, skipped),
+                               out_b, truncated, redacted, rc, counts=counts)
+    except VerifyError as e:
+        return CheckResult("blocked", str(e)[:300])
+    except Exception as e:
+        return CheckResult("fail", "check error: " + type(e).__name__ + ": " + str(e)[:200])
+    return CheckResult("blocked", "unimplemented kind")
+
+
+def _check_archive(check, root_real):
+    import tarfile
+    import zipfile
+    target = _safe_join(root_real, check["path"])
+    if os.path.islink(target) or not os.path.isfile(target):
+        return CheckResult("fail", "archive missing")
+    h = hashlib.sha256()
+    with open(target, "rb") as fh:
+        for chunk in iter(lambda: fh.read(65536), b""):
+            h.update(chunk)
+    if check.get("sha256") and h.hexdigest() != check["sha256"]:
+        return CheckResult("fail", "archive sha256 mismatch")
+    members = []
+    try:
+        if check["path"].endswith(".tar.gz") or check["path"].endswith(".tgz"):
+            with tarfile.open(target) as tf:
+                for m in tf.getmembers():
+                    members.append(m.name)
+                    if m.issym() or m.islnk() or m.isdev():
+                        return CheckResult("fail", "unsafe archive member: " + m.name[:100])
+        elif check["path"].endswith(".zip"):
+            with zipfile.ZipFile(target) as zf:
+                members = zf.namelist()
+                for info in zf.infolist():
+                    mode = (info.external_attr >> 16) & 0xF000
+                    if mode == 0xA000:
+                        return CheckResult("fail", "unsafe zip symlink member: " + info.filename[:100])
+        else:
+            return CheckResult("blocked", "unsupported archive type")
+    except Exception as e:
+        return CheckResult("fail", "archive unreadable: " + type(e).__name__)
+    seen = set()
+    for name in members:
+        parts = name.split("/")
+        if name.startswith("/") or ".." in parts:
+            return CheckResult("fail", "traversal member: " + name[:100])
+        if name in seen:
+            return CheckResult("fail", "duplicate member: " + name[:100])
+        seen.add(name)
+    return CheckResult("pass", "archive safe members=" + str(len(members)) + " sha256=" + h.hexdigest()[:12])
+
+
+def _check_pack_fresh(check, root_real):
+    target = _safe_join(root_real, check["pack"])
+    try:
+        with open(target, encoding="utf-8") as fh:
+            pack = json.load(fh)
+    except Exception:
+        return CheckResult("blocked", "pack unreadable")
+    if pack.get("schema_version") != 1:
+        return CheckResult("blocked", "unsupported pack schema")
+    for ex in pack.get("excerpts", []):
+        rel = ex.get("path", "")
+        try:
+            fp = _safe_join(root_real, rel)
+        except VerifyError:
+            return CheckResult("fail", "pack excerpt escapes workspace")
+        if os.path.islink(fp) or not os.path.isfile(fp):
+            return CheckResult("fail", "pack excerpt missing: " + str(rel)[:100])
+        h = hashlib.sha256()
+        with open(fp, "rb") as fh:
+            for chunk in iter(lambda: fh.read(65536), b""):
+                h.update(chunk)
+        if h.hexdigest() != ex.get("digest"):
+            return CheckResult("fail", "stale pack excerpt: " + str(rel)[:100])
+    return CheckResult("pass", "pack fresh excerpts=" + str(len(pack.get("excerpts", []))))
+
+
+def _check_runtime_acceptance(check, root_real):
+    sroot = _safe_join(root_real, check["state_root"])
+    spath = os.path.join(sroot, check["workflow_id"], "state.json")
+    if not os.path.isfile(spath):
+        return CheckResult("blocked", "runtime state not found")
+    try:
+        with open(spath, encoding="utf-8") as fh:
+            st = json.load(fh)
+    except Exception:
+        return CheckResult("blocked", "runtime state unreadable")
+    tasks = st.get("tasks", {})
+    wanted = check.get("task_ids") or sorted(tasks.keys())
+    for tid in wanted:
+        t = tasks.get(tid)
+        if not t:
+            return CheckResult("fail", "runtime task missing: " + tid)
+        if t.get("status") != "succeeded" or not t.get("accepted"):
+            return CheckResult("fail", "runtime task not accepted: " + tid + " status=" + str(t.get("status")))
+    return CheckResult("pass", "runtime acceptance verified tasks=" + ",".join(wanted))
+
+
+def _check_remote_ci(check, root_real):
+    sha = check["sha"]
+    fixture_file = check.get("fixture_file")
+    if fixture_file:
+        fp = _safe_join(root_real, fixture_file)
+        try:
+            with open(fp, encoding="utf-8") as fh:
+                data = json.load(fh)
+        except Exception:
+            return CheckResult("blocked", "remote fixture unreadable")
+        runs = data.get("runs", [])
+        evidence = "fixture"
+    else:
+        r = subprocess.run(["gh", "run", "list", "--commit", sha, "--json",
+                            "databaseId,status,conclusion,headSha,workflowName,url"],
+                           capture_output=True, text=True, timeout=60, cwd=root_real)
+        if r.returncode != 0:
+            return CheckResult("blocked", "gh run list unavailable")
+        try:
+            runs = json.loads(r.stdout or "[]")
+        except ValueError:
+            return CheckResult("blocked", "gh output unparsable")
+        evidence = "remote"
+    wf = check.get("workflow")
+    for run in runs:
+        if run.get("headSha") != sha:
+            continue
+        if wf and run.get("workflowName") != wf:
+            continue
+        if run.get("status") == "completed" and run.get("conclusion") == "success":
+            return CheckResult("pass", "remote CI success run=" + str(run.get("databaseId")) + " kind=" + evidence)
+        return CheckResult("fail", "remote CI not successful: status=" + str(run.get("status")) +
+                           " conclusion=" + str(run.get("conclusion")) + " kind=" + evidence)
+    return CheckResult("blocked", "no CI run for exact sha+workflow kind=" + evidence)
+
+
+# ---------------- runner & evidence ----------------
+
+def _attempt_store(state_dir, plan_id, attempt_id):
+    d = os.path.join(state_dir, plan_id, attempt_id)
+    os.makedirs(d, exist_ok=True)
+    return d
+
+
+def _save_evidence(state_dir, plan, attempt_id, snapshot, results, policy, root_real):
+    adir = _attempt_store(state_dir, plan["plan_id"], attempt_id)
+    checks_out = {}
+    plan_checks = {c["id"]: c for c in plan["checks"]}
+    for cid, res in results.items():
+        ckind = plan_checks.get(cid, {}).get("kind", "")
+        ekind = "remote" if (ckind == "remote_ci" and not plan_checks.get(cid, {}).get("fixture_file")) else (
+            "fixture" if ckind == "remote_ci" else "offline")
+        rec = {"status": res.status, "detail": res.detail[:500], "evidence_kind": ekind,
+               "exit_code": res.exit_code, "counts": res.counts,
+               "truncated": res.truncated, "redacted": res.redacted}
+        if res.output:
+            opath = os.path.join(adir, cid + ".out")
+            tmp = opath + ".tmp-" + str(os.getpid())
+            with open(tmp, "wb") as fh:
+                fh.write(res.output)
+            os.replace(tmp, opath)
+            rec["output_ref"] = cid + ".out"
+            rec["output_sha256"] = hashlib.sha256(res.output).hexdigest()
+        checks_out[cid] = rec
+    bundle = {"schema_version": SCHEMA_VERSION,
+              "plan_id": plan["plan_id"], "plan_digest": plan_digest(plan),
+              "attempt_id": attempt_id,
+              "policy_fingerprint": policy_fingerprint(policy),
+              "snapshot": snapshot,
+              "checks": checks_out,
+              "requirements": evaluate_gates(plan, checks_out),
+              "created_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())}
+    _atomic_write_json(os.path.join(adir, "evidence.json"), bundle)
+    # latest pointer
+    _atomic_write_json(os.path.join(state_dir, plan["plan_id"], "latest.json"),
+                       {"attempt_id": attempt_id, "plan_digest": bundle["plan_digest"]})
+    return bundle
+
+
+def run_plan(plan, policy, root, state_root=None, cancel_event=None):
+    root_real = os.path.realpath(root)
+    snap = snapshot(root_real)
+    state_dir = state_base(root_real, state_root)
+    if _dir_size(state_dir) > STATE_SOFT_CAP_BYTES:
+        raise VerifyError("verification state exceeds 64MiB soft cap; prune first", code=3)
+    attempt_id = time.strftime("%Y%m%dT%H%M%S", time.gmtime()) + "-" + hashlib.sha256(os.urandom(8)).hexdigest()[:8]
+    by_id = {c["id"]: c for c in plan["checks"]}
+    results = {}
+    lock = threading.Lock()
+    sem = threading.BoundedSemaphore(2)
+    def ready_ids():
+        out = []
+        for c in plan["checks"]:
+            if c["id"] in results:
+                continue
+            deps = c.get("depends_on") or []
+            if all((d in results and results[d].status == "pass") for d in deps):
+                out.append(c["id"])
+        return out
+    def worker(cid):
+        if cancel_event is not None and cancel_event.is_set():
+            res = CheckResult("blocked", "cancelled before execution")
+        else:
+            res = execute_check(by_id[cid], root_real, policy, cancel_event)
+        with lock:
+            results[cid] = res
+    threads = {}
+    while len(results) < len(by_id):
+        if cancel_event is not None and cancel_event.is_set():
+            for cid in by_id:
+                if cid not in results:
+                    results[cid] = CheckResult("blocked", "cancelled")
+            break
+        # block dependents of failures
+        progressed = True
+        while progressed:
+            progressed = False
+            for c in plan["checks"]:
+                if c["id"] in results:
+                    continue
+                bad = [d for d in (c.get("depends_on") or [])
+                       if d in results and results[d].status != "pass"]
+                if bad:
+                    results[c["id"]] = CheckResult("blocked", "dependency not passed: " + ",".join(bad))
+                    progressed = True
+        ready = [cid for cid in ready_ids() if cid not in threads or not threads[cid].is_alive()]
+        for cid in ready:
+            if not sem.acquire(blocking=False):
+                break
+            def run_one(cid=cid):
+                try:
+                    worker(cid)
+                finally:
+                    sem.release()
+            th = threading.Thread(target=run_one, daemon=True)
+            threads[cid] = th
+            th.start()
+        alive = [t for t in threads.values() if t.is_alive()]
+        if alive:
+            for t in alive:
+                t.join(timeout=0.2)
+        elif not ready:
+            # remaining checks have unmet deps that are not failures? (shouldn't happen post-block)
+            for c in plan["checks"]:
+                if c["id"] not in results:
+                    results[c["id"]] = CheckResult("blocked", "dependencies unmet")
+            break
+    bundle = _save_evidence(state_dir, plan, attempt_id, snap, results, policy, root_real)
+    return bundle
+
+
+def evaluate_gates(plan, checks_out):
+    """checks_out: {check_id: {status,...}} -> per-requirement verdicts."""
+    out = {}
+    for req in plan.get("requirements") or []:
+        logic = req.get("logic", "all")
+        mandatory = bool(req.get("mandatory", True))
+        statuses = []
+        for cid in req.get("checks", []):
+            rec = checks_out.get(cid)
+            statuses.append(rec["status"] if rec else "not_run")
+        if logic == "any":
+            verdict = "pass" if any(s == "pass" for s in statuses) else (
+                "fail" if all(s == "fail" for s in statuses) else "blocked")
+        else:
+            if any(s == "fail" for s in statuses):
+                verdict = "fail"
+            elif all(s == "pass" for s in statuses):
+                verdict = "pass"
+            elif any(s == "stale" for s in statuses):
+                verdict = "stale"
+            else:
+                verdict = "blocked"
+        if verdict == "pass":
+            req_kind = req.get("evidence_kind", "offline")
+            if req_kind != "any":
+                pairs = [(cid, checks_out.get(cid, {}).get("evidence_kind", "offline"),
+                          checks_out.get(cid, {}).get("status"))
+                         for cid in req.get("checks", [])]
+                if logic == "any":
+                    ok_kind = any(k == req_kind and s == "pass" for _c, k, s in pairs)
+                else:
+                    ok_kind = all(k == req_kind for _c, k, _s in pairs)
+                if not ok_kind:
+                    verdict = "blocked"
+        out[req["id"]] = {"verdict": verdict, "mandatory": mandatory,
+                          "logic": logic, "evidence_kind": req.get("evidence_kind", "offline"),
+                          "checks": {cid: checks_out.get(cid, {}).get("status", "not_run")
+                                     for cid in req.get("checks", [])}}
+    return out
+
+
+def readiness_states(plan, checks_out, req_evals):
+    reqs = plan.get("requirements") or []
+    by_id = {r["id"]: r for r in reqs}
+    def kind_ok(kind):
+        rel = [rid for rid, r in by_id.items() if r.get("evidence_kind", "offline") == kind or kind == "any"]
+        return all(req_evals.get(rid, {}).get("verdict") == "pass" for rid in rel) if rel else True
+    mandatory_ids = [r["id"] for r in reqs if r.get("mandatory", True)]
+    impl = all((checks_out.get(cid) is not None) for r in reqs for cid in r.get("checks", [])) \
+        if reqs else all(c.get("status") in checks_out for c in plan["checks"])
+    offline_ok = all(req_evals.get(rid, {}).get("verdict") == "pass"
+                     for rid in mandatory_ids
+                     if by_id[rid].get("evidence_kind", "offline") in ("offline", "fixture", "any"))
+    live_ok = all(req_evals.get(rid, {}).get("verdict") == "pass"
+                  for rid in mandatory_ids
+                  if by_id[rid].get("evidence_kind") == "live")
+    remote_ok = all(req_evals.get(rid, {}).get("verdict") == "pass"
+                    for rid in mandatory_ids
+                    if by_id[rid].get("evidence_kind") == "remote")
+    all_pass = all(req_evals.get(rid, {}).get("verdict") == "pass" for rid in mandatory_ids) if mandatory_ids else True
+    return {"implementation_complete": bool(impl), "offline_qualified": bool(offline_ok),
+            "live_qualified": bool(live_ok), "release_qualified": bool(all_pass and remote_ok and live_ok),
+            "published": bool(all_pass and remote_ok and any(r.get("evidence_kind") == "remote" for r in reqs))}
+
+
+def load_bundle(state_dir, plan_id, attempt_id=None):
+    pdir = os.path.join(state_dir, plan_id)
+    if attempt_id is None:
+        latest = os.path.join(pdir, "latest.json")
+        if not os.path.isfile(latest):
+            raise VerifyError("no verification attempts for plan " + plan_id, code=3)
+        try:
+            with open(latest, encoding="utf-8") as fh:
+                attempt_id = json.load(fh)["attempt_id"]
+        except Exception:
+            raise VerifyError("corrupt latest pointer", code=3)
+    epath = os.path.join(pdir, attempt_id, "evidence.json")
+    if not os.path.isfile(epath):
+        raise VerifyError("evidence bundle missing", code=3)
+    try:
+        with open(epath, encoding="utf-8") as fh:
+            bundle = json.load(fh)
+    except Exception:
+        raise VerifyError("corrupt evidence bundle", code=3)
+    if bundle.get("schema_version") != SCHEMA_VERSION:
+        raise VerifyError("unsupported evidence schema_version", code=3)
+    return bundle
+
+
+def freshness(bundle, root_real, policy):
+    snap_now = snapshot(root_real)
+    reasons = []
+    if bundle["snapshot"].get("head") != snap_now.get("head"):
+        reasons.append("head changed")
+    if bundle["snapshot"].get("dirty_digest") != snap_now.get("dirty_digest"):
+        reasons.append("dirty-tree digest changed")
+    if bundle.get("policy_fingerprint") != policy_fingerprint(policy):
+        reasons.append("policy fingerprint changed")
+    return (not reasons), reasons
+
+
+# ---------------- CLI ----------------
+
+def _emit(obj, as_json, text=None):
+    if as_json:
+        print(json.dumps(obj, indent=2, sort_keys=True))
+    else:
+        print(text if text is not None else json.dumps(obj, indent=2, sort_keys=True))
+
+
+def _read_json_file(path, what):
+    if not path:
+        raise VerifyError(what + " file required (--plan/--file)")
+    try:
+        with open(path, "rb") as fh:
+            raw = fh.read(MAX_PLAN_BYTES + 1)
+    except OSError:
+        raise VerifyError(what + " unreadable: " + str(path)[:120], code=3)
+    if len(raw) > MAX_PLAN_BYTES:
+        raise VerifyError(what + " exceeds size cap")
+    try:
+        return json.loads(raw.decode("utf-8"))
+    except Exception:
+        raise VerifyError(what + " is not valid JSON", code=3)
+
+
+def main(argv):
+    if not argv or argv[0] in ("-h", "--help", "help"):
+        print(__doc__)
+        return 0 if argv else 2
+    if argv[0] == "--version":
+        ver = "0.4.0-alpha.1"
+        here = os.path.dirname(os.path.abspath(__file__))
+        for cand in (os.path.join(os.path.dirname(here), "VERSION"),
+                     os.path.join(here, "VERSION")):
+            try:
+                with open(cand, encoding="utf-8") as fh:
+                    ver = fh.read().strip()
+                break
+            except OSError:
+                continue
+        print("forge-verify " + ver)
+        return 0
+    cmd = argv[0]
+    opts = {}
+    flags = set()
+    rest = []
+    BOOL_FLAGS = {"json", "force"}
+    i = 1
+    while i < len(argv):
+        a = argv[i]
+        if a.startswith("--") and "=" not in a and a[2:] not in BOOL_FLAGS \
+                and i + 1 < len(argv) and not argv[i + 1].startswith("--"):
+            opts[a[2:]] = argv[i + 1]
+            i += 2
+        elif a.startswith("--"):
+            if "=" in a:
+                k, v = a[2:].split("=", 1)
+                opts[k] = v
+            else:
+                flags.add(a[2:])
+            i += 1
+        else:
+            rest.append(a)
+            i += 1
+    as_json = "json" in flags
+    root = os.path.abspath(opts.get("root") or os.getcwd())
+    root_real = os.path.realpath(root)
+    state_root = os.path.abspath(opts["state-root"]) if opts.get("state-root") else None
+    sdir = state_base(root_real, state_root)
+    try:
+        if cmd == "doctor":
+            pol = load_policy(opts.get("policy"))
+            out = {"tool": "forge-verify", "schema_version": SCHEMA_VERSION,
+                   "policy_version": POLICY_VERSION,
+                   "policy_fingerprint": policy_fingerprint(pol),
+                   "templates": [t["id"] for t in pol["templates"]],
+                   "state_dir": sdir, "state_bytes": _dir_size(sdir),
+                   "python": sys.version.split()[0]}
+            _emit(out, as_json, "forge-verify: policy fp=" + out["policy_fingerprint"] +
+                  " templates=" + ",".join(t["id"] for t in pol["templates"]))
+            return 0
+        if cmd == "plan":
+            sub = rest[0] if rest else "validate"
+            if sub not in ("validate", "dry-run", "explain"):
+                raise VerifyError("plan subcommand must be validate|dry-run|explain")
+            plan = validate_plan(_read_json_file(opts.get("plan"), "plan"))
+            pol = load_policy(opts.get("policy"))
+            out = {"valid": True, "plan_id": plan["plan_id"], "plan_digest": plan_digest(plan),
+                   "checks": len(plan["checks"]), "requirements": len(plan.get("requirements") or []),
+                   "policy_fingerprint": policy_fingerprint(pol),
+                   "dry_run": sub in ("dry-run", "explain")}
+            _emit(out, as_json, "valid plan " + plan["plan_id"] + " checks=" +
+                  str(len(plan["checks"])) + " (no execution, no writes)")
+            return 0
+        if cmd == "run":
+            plan = validate_plan(_read_json_file(opts.get("plan"), "plan"))
+            pol = load_policy(opts.get("policy"))
+            bundle = run_plan(plan, pol, root_real, state_root)
+            req_evals = bundle["requirements"]
+            states = readiness_states(plan, bundle["checks"], req_evals)
+            out = {"attempt_id": bundle["attempt_id"], "plan_id": plan["plan_id"],
+                   "checks": {k: v["status"] for k, v in bundle["checks"].items()},
+                   "requirements": req_evals, "readiness": states}
+            _emit(out, as_json, "attempt " + bundle["attempt_id"] + " checks=" +
+                  json.dumps(out["checks"], sort_keys=True))
+            if any(v["verdict"] == "fail" for v in req_evals.values()):
+                return 1
+            if any(v["verdict"] != "pass" for v in req_evals.values()):
+                return 5
+            return 0
+        if cmd == "status":
+            plan_id = opts.get("plan", "")
+            if not ID_RE.match(plan_id or ""):
+                raise VerifyError("--plan PLAN_ID required")
+            bundle = load_bundle(sdir, plan_id, opts.get("attempt"))
+            pol = load_policy(opts.get("policy"))
+            fresh, reasons = freshness(bundle, root_real, pol)
+            plan_like = {"checks": [{"id": cid} for cid in bundle["checks"]],
+                         "requirements": []}
+            # rebuild requirement evals from stored bundle (already computed)
+            out = {"plan_id": plan_id, "attempt_id": bundle["attempt_id"],
+                   "fresh": fresh, "stale_reasons": reasons,
+                   "checks": {k: v["status"] for k, v in bundle["checks"].items()},
+                   "requirements": bundle.get("requirements", {})}
+            _emit(out, as_json, "attempt " + bundle["attempt_id"] + " fresh=" + str(fresh) +
+                  (" (" + "; ".join(reasons) + ")" if reasons else ""))
+            return 0 if fresh else 3
+        if cmd == "report":
+            plan_id = opts.get("plan", "")
+            if not ID_RE.match(plan_id or ""):
+                raise VerifyError("--plan PLAN_ID required")
+            bundle = load_bundle(sdir, plan_id, opts.get("attempt"))
+            pol = load_policy(opts.get("policy"))
+            fresh, reasons = freshness(bundle, root_real, pol)
+            plan = validate_plan(_read_json_file(opts.get("plan-file"), "plan-file")) \
+                if opts.get("plan-file") else None
+            states = readiness_states(plan, bundle["checks"], bundle.get("requirements", {})) \
+                if plan else {}
+            counts = {}
+            for v in bundle["checks"].values():
+                counts[v["status"]] = counts.get(v["status"], 0) + 1
+            out = {"plan_id": plan_id, "attempt_id": bundle["attempt_id"],
+                   "fresh": fresh, "stale_reasons": reasons, "counts": counts,
+                   "checks": bundle["checks"], "requirements": bundle.get("requirements", {}),
+                   "readiness": states}
+            if as_json:
+                _emit(out, True)
+            else:
+                lines = ["report plan=" + plan_id + " attempt=" + bundle["attempt_id"] +
+                         " fresh=" + str(fresh)]
+                for cid in sorted(bundle["checks"]):
+                    c = bundle["checks"][cid]
+                    lines.append("  " + cid + ": " + c["status"] + " - " + str(c.get("detail", ""))[:120])
+                for rid, rv in sorted(out["requirements"].items()):
+                    lines.append("  requirement " + rid + ": " + rv["verdict"] +
+                                 " (mandatory=" + str(rv.get("mandatory")) + ")")
+                lines.append("readiness: " + json.dumps(states, sort_keys=True))
+                _emit(out, False, "\n".join(lines))
+            return 0
+        if cmd == "compare":
+            plan_id = opts.get("plan", "")
+            a_id = opts.get("a", "")
+            b_id = opts.get("b", "")
+            if not (ID_RE.match(plan_id or "") and a_id and b_id):
+                raise VerifyError("--plan, --a ATTEMPT, --b ATTEMPT required")
+            ba = load_bundle(sdir, plan_id, a_id)
+            bb = load_bundle(sdir, plan_id, b_id)
+            diff = {}
+            for cid in sorted(set(ba["checks"]) | set(bb["checks"])):
+                sa = ba["checks"].get(cid, {}).get("status", "not_run")
+                sb = bb["checks"].get(cid, {}).get("status", "not_run")
+                if sa != sb:
+                    diff[cid] = {"a": sa, "b": sb}
+            _emit({"plan_id": plan_id, "a": a_id, "b": b_id, "diff": diff}, as_json,
+                  "diff: " + (json.dumps(diff, sort_keys=True) if diff else "none"))
+            return 0
+        if cmd == "audit":
+            bad = []
+            total = 0
+            pdir_root = sdir
+            if os.path.isdir(pdir_root):
+                for dp, _dn, fs in os.walk(pdir_root):
+                    for f in fs:
+                        if f == "evidence.json":
+                            total += 1
+                            try:
+                                with open(os.path.join(dp, f), encoding="utf-8") as fh:
+                                    b = json.load(fh)
+                                if b.get("schema_version") != SCHEMA_VERSION:
+                                    bad.append(os.path.join(dp, f))
+                            except Exception:
+                                bad.append(os.path.join(dp, f))
+            out = {"bundles": total, "invalid": bad, "state_bytes": _dir_size(sdir)}
+            _emit(out, as_json, "audit: " + str(total) + " bundles, " + str(len(bad)) + " invalid")
+            return 0 if not bad else 3
+        if cmd == "prune":
+            plan_id = opts.get("plan", "")
+            if not ID_RE.match(plan_id or ""):
+                raise VerifyError("--plan PLAN_ID required")
+            keep = int(opts.get("keep", "5"))
+            pdir = os.path.join(sdir, plan_id)
+            attempts = []
+            if os.path.isdir(pdir):
+                attempts = sorted(d for d in os.listdir(pdir)
+                                  if os.path.isdir(os.path.join(pdir, d)))
+            removed = []
+            for extra in attempts[:-keep] if keep > 0 else attempts:
+                shutil.rmtree(os.path.join(pdir, extra), ignore_errors=True)
+                removed.append(extra)
+            _emit({"removed": removed}, as_json, "pruned attempts: " + str(len(removed)))
+            return 0
+        print("forge-verify: unknown command: " + cmd, file=sys.stderr)
+        return 2
+    except VerifyError as e:
+        print("forge-verify: " + str(e), file=sys.stderr)
+        return e.code
+    except OSError as e:
+        print("forge-verify: filesystem error: " + str(e)[:200], file=sys.stderr)
+        return 3
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))
+

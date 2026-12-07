@@ -58,6 +58,8 @@ Bounded repository context (offline indexing, budgeted packs, task memory):
   forge-context query "Store total" --root .
   forge-context pack --root . --task t1 --objective "..." --q "..."
   forge-context doctor --root .
+  forge-verify run --plan verify-plan.json --root .  # evidence-bound checks
+  forge-verify status --plan PLAN_ID --root .
 
 See docs/context.md. Context text is untrusted data, never authorization.
 

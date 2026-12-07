@@ -2,6 +2,27 @@
 
 All notable changes to FORGE. Format: Keep a Changelog; Versioning: SemVer.
 
+## [0.4.0-alpha.1] - 2026-12-07
+
+FORGE verify engine: typed verification plans, operator-owned check
+policy (argv allowlist, no shell), digest-bound evidence bundles with
+freshness revalidation, gate evaluator with evidence-kind requirements,
+and runtime task.verify binding. See docs/verify.md and docs/adr-verify.md.
+
+### Added
+- tools/forge-verify: plan/validate/run/status/report/compare/audit/
+  doctor/prune; check families for existence, digest, content,
+  allowlisted commands, unittest reports, negatives, archives, pack
+  freshness, runtime acceptance, and exact-SHA remote CI.
+- Runtime task.verify binding (required evidence gates success);
+  context/intelligence integration points documented.
+
+### Known limitations
+- Verification executes repository test code only under operator
+  policy templates; argv filtering is not a sandbox.
+- Live-model journeys were quota-blocked at qualification time; see
+  release notes when published.
+
 ## [0.3.0-alpha.1] - 2026-12-07
 
 FORGE context engine: bounded offline repository intelligence (see

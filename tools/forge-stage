@@ -16,7 +16,7 @@ import shutil
 import subprocess
 import sys
 
-BIN_TOOLS = ["forge-state", "forge-authz", "forge-skills", "forge-runtime", "forge-context", "forge-intelligence"]
+BIN_TOOLS = ["forge-state", "forge-authz", "forge-skills", "forge-runtime", "forge-context", "forge-intelligence", "forge-verify"]
 
 
 def sha256(path):
@@ -58,7 +58,7 @@ def build_plan(source):
     readme = os.path.join(source, "README.md")
     if os.path.isfile(readme):
         plan.append((readme, os.path.join("forge", "README.md")))
-    for rel in ("docs/runtime.md", "docs/adr-runtime.md", "docs/context.md", "docs/adr-context.md", "docs/intelligence.md", "docs/adr-intelligence.md"):
+    for rel in ("docs/runtime.md", "docs/adr-runtime.md", "docs/context.md", "docs/adr-context.md", "docs/intelligence.md", "docs/adr-intelligence.md", "docs/verify.md"):
         doc = os.path.join(root, rel)
         if os.path.isfile(doc):
             plan.append((doc, os.path.join("forge", rel)))
