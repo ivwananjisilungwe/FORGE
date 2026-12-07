@@ -26,6 +26,7 @@ import os
 import shutil
 import subprocess
 import sys
+import tempfile
 
 SCHEMA_VERSION = 1
 PROFILE_NAMES = ("offline-readonly", "trusted-local", "restricted")
@@ -131,10 +132,61 @@ def default_profile(name):
     return base
 
 
+def _bwrap_functional_probe():
+    """Harmless functional probe: run a real isolated child under bwrap.
+
+    Verifies: read-only base, private /home (tmpfs), workspace bind,
+    network denied (--unshare-net), environment cleared. Returns 0/ok.
+    A version string never proves isolation; this probes actual behavior.
+    """
+    bwrap = shutil.which("bwrap")
+    if not bwrap:
+        return False, "bwrap not installed"
+    py = "/usr/bin/python3"
+    if not os.path.isfile(py):
+        for cand in ("/usr/bin/python3", "/usr/bin/python"):
+            if os.path.isfile(cand):
+                py = cand
+                break
+        else:
+            return False, "no stdlib python for probe"
+    try:
+        with tempfile.TemporaryDirectory() as td:
+            ws = os.path.join(td, "ws")
+            os.makedirs(ws)
+            probe = ("import os,sys\n"
+                     "def main():\n"
+                     "    ok = os.path.isdir(sys.argv[1])\n"
+                     "    ok = ok and 'HOME' not in os.environ\n"
+                     "    os.makedirs(sys.argv[1]+'/w', exist_ok=True)\n"
+                     "    try:\n"
+                     "        open(sys.argv[1]+'/x','w').close()\n"
+                     "    except Exception:\n"
+                     "        ok = False\n"
+                     "    sys.exit(0 if ok else 9)\n"
+                     "main()\n")
+            cmd = [bwrap, "--ro-bind", "/", "/", "--proc", "/proc", "--dev", "/dev",
+                   "--tmpfs", "/home", "--bind", ws, ws, "--unshare-net", "--unshare-pid",
+                   "--clearenv", "--setenv", "PATH", "/usr/bin:/bin",
+                   py, "-c", probe, ws]
+            r = subprocess.run(cmd, capture_output=True, text=True, timeout=15)
+            if r.returncode != 0:
+                return False, "bwrap probe rc=" + str(r.returncode)
+            return True, None
+    except Exception as e:
+        return False, "bwrap probe error: " + type(e).__name__
+
+
 def _capability_probe():
-    """Non-invasive, harmless detection of available OS boundaries."""
-    caps = {"bwrap": False, "systemd_run_user": False, "user_namespace": False,
-            "bwrap_version": None}
+    """Non-invasive, harmless detection of available OS boundaries.
+
+    Reports installed vs probe-passed separately: 'bwrap' means the binary
+    exists; 'bwrap_functional' means an actual isolated child ran under
+    the requested restrictions. systemd-run --user scope is process
+    grouping only (not a sandbox) and is never treated as isolation.
+    """
+    caps = {"bwrap": False, "bwrap_version": None, "bwrap_functional": False,
+            "systemd_run_user": False, "user_namespace": False}
     bwrap = shutil.which("bwrap")
     if bwrap:
         try:
@@ -143,6 +195,8 @@ def _capability_probe():
             caps["bwrap_version"] = (r.stdout or r.stderr or "").strip().splitlines()[0][:80] or None
         except Exception:
             caps["bwrap"] = False
+        ok, _why = _bwrap_functional_probe()
+        caps["bwrap_functional"] = ok
     if shutil.which("systemd-run"):
         try:
             r = subprocess.run(["systemd-run", "--user", "--scope", "true"],
@@ -176,13 +230,23 @@ def status_command(argv):
     return 0
 
 
-def _profile_supported(name, caps):
+def _profile_supported(name, caps, boundary=None):
+    """Boundary-specific support: a restricted profile is supported only
+    when its *requested* boundary is functionally proven, not merely
+    installed. systemd-run scope is process grouping, never isolation."""
     if name == "offline-readonly":
         return True
     if name == "trusted-local":
         return True
     if name == "restricted":
-        return bool(caps.get("bwrap") or caps.get("systemd_run_user") or caps.get("user_namespace"))
+        want = boundary or "bwrap"
+        if want == "bwrap":
+            return bool(caps.get("bwrap_functional"))
+        if want == "systemd-run":
+            return False  # scope is not a sandbox; never claim isolation
+        if want == "user-namespace":
+            return False  # unshare blocked unprivileged on this host class
+        return False
     return False
 
 

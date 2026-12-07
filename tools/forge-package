@@ -14,6 +14,7 @@ Exit: 0 ok, 1 verification failure, 2 usage.
 import hashlib
 import json
 import os
+import re
 import shutil
 import sys
 import tarfile
@@ -202,11 +203,17 @@ def build_archive(out_dir):
 
 
 def verify_archive(path):
-    """Hardened archive verification (P10): rejects unsafe member names,
-    symlinks/hardlinks/device nodes, duplicates, and unbounded expansion.
+    """Hardened archive verification (P10/P11): rejects unsafe member names,
+    symlinks/hardlinks/device nodes, duplicates, unbounded expansion, and
+    members that do not match the archive's own declared identity (stale or
+    renamed artifacts fail instead of passing under the current VERSION).
     """
     name = os.path.basename(path)
-    prefix = "forge-v" + version()
+    m = re.match(r"^(forge-v[0-9A-Za-z._-]+?)\.(tar\.gz|zip)$", name)
+    prefix = m.group(1) if m else "forge-v" + version()
+    if prefix != "forge-v" + version():
+        print("forge-package: note: verifying historical artifact " + prefix +
+              " (current VERSION " + version() + ")", file=sys.stderr)
     MAX_MEMBERS = 10000
     MAX_TOTAL_BYTES = 512 * 1024 * 1024  # 512 MiB uncompressed cap
     bad = []

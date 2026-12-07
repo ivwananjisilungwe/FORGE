@@ -19,7 +19,7 @@ import sys
 import time
 from datetime import datetime, timezone
 
-FACADE_VERSION_FALLBACK = "0.9.0-alpha.1"
+FACADE_VERSION_FALLBACK = "0.9.0-beta.1"
 SCHEMA_VERSION = 1
 HERE = os.path.dirname(os.path.abspath(__file__))
 CORE_TOOLS = ["forge-runtime", "forge-context", "forge-intelligence",

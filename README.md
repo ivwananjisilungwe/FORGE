@@ -5,7 +5,7 @@ built on OpenCode.
 
 Publisher: Ivwananji Technologies
 Repository: github.com/ivwananjisilungwe/FORGE
-Status: 0.9.0-alpha.1 developer-experience preview (development branch;
+Status: 0.9.0-beta.1 security-hardening preview (development branch;
 not yet release-qualified). Published releases: v0.1.0-alpha.1,
 v0.2.0-alpha.1. See CHANGELOG.md.
 

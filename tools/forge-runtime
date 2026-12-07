@@ -364,8 +364,23 @@ def validate_plan(raw, raw_bytes_len=None):
                 queue.append(c)
     if seen_n != len(norm_tasks):
         raise PlanError("dependency cycle detected")
-    return {"schema_version": SCHEMA_VERSION, "workflow_id": wid,
+    # F13: security profile must survive normalization; pin the effective
+    # policy identity (name + boundary + digest) so plan_digest, checkpoint
+    # and resume are all bound to the validated policy.
+    norm = {"schema_version": SCHEMA_VERSION, "workflow_id": wid,
             "title": raw.get("title", ""), "limits": norm_limits, "tasks": norm_tasks}
+    if sec is not None:
+        import importlib.machinery as _mach
+        _pol = os.path.join(os.path.dirname(os.path.abspath(__file__)), "forge-policy")
+        _pmod = _mach.SourceFileLoader("forge_policy_n", _pol).load_module()
+        _canon = json.dumps(sec, sort_keys=True, separators=(",", ":"))
+        norm["security_profile"] = json.loads(_canon)
+        norm["effective_policy"] = {
+            "profile": sec["name"],
+            "boundary": sec.get("boundary", "none"),
+            "policy_digest": hashlib.sha256(_canon.encode("utf-8")).hexdigest(),
+        }
+    return norm
 
 
 DEFAULT_MODEL = "opencode/subq-savant-1.4-free"
@@ -1081,6 +1096,10 @@ class Runtime:
                 self.condition.notify_all()
         task = dict(task)
         task["_limits"] = self.plan["limits"]
+        # F13: bind the effective security policy to every worker so the
+        # adapter can enforce the OS boundary at actual dispatch.
+        task["_security_profile"] = self.plan.get("security_profile")
+        task["_effective_policy"] = self.plan.get("effective_policy")
         ctx = Ctx(self.workspace, self.store, task, attempt_n, cancel_ev, on_awaiting)
         ctx.context_text = None
         ctx.verify_snapshot = None
@@ -1405,6 +1424,77 @@ def _open_operator_tty():
     return os.open("/dev/tty", os.O_RDWR)
 
 
+def _policy_launch_cmd(task, argv):
+    """F13: return the actual argv to spawn for a worker under its
+    effective security policy. Restricted profiles run inside a
+    functionally-probed bwrap boundary: read-only base, writable owned
+    workspace only, private /home + /tmp, no network (--unshare-net),
+    cleared environment with a validated allowlist, no TTY/control fds.
+    Returns (argv, env) or None when no wrapper is required. Raises
+    AdapterUnavailable when the requested boundary is not available
+    (fail closed, never silently downgrade to bare execution)."""
+    prof = (task or {}).get("_security_profile")
+    if not prof:
+        return None
+    name = prof.get("name")
+    if name in ("offline-readonly", "trusted-local"):
+        return None
+    if name != "restricted":
+        return AdapterResult("failed", "unsupported",
+                             "unknown security profile: " + str(name))
+    boundary = prof.get("boundary", "none")
+    if boundary != "bwrap":
+        return AdapterResult("failed", "unsupported",
+                             "restricted profile boundary unsupported: " + str(boundary))
+    import importlib.machinery as _mach
+    _pol = os.path.join(os.path.dirname(os.path.abspath(__file__)), "forge-policy")
+    _pmod = _mach.SourceFileLoader("forge_policy_l", _pol).load_module()
+    caps = _pmod._capability_probe()
+    if not _pmod._profile_supported("restricted", caps, boundary="bwrap"):
+        return AdapterResult("failed", "unsupported",
+                             "restricted boundary unavailable (fail closed, no downgrade)")
+    net = (prof.get("policy") or {}).get("network", "provider-only")
+    if net != "blocked":
+        # bwrap --unshare-net denies all networking; provider-only cannot
+        # be enforced safely yet -> refuse rather than over-claim.
+        return AdapterResult("failed", "unsupported",
+                             "restricted network mode not safely enforceable: " + str(net))
+    ws = os.path.realpath(((task or {}).get("_cwd") or "."))
+    bwrap = shutil.which("bwrap")
+    env_allow = []
+    for k in ("PATH", "LANG", "LC_ALL"):
+        if k in os.environ:
+            env_allow += ["--setenv", k, os.environ[k]]
+    env_allow += ["--setenv", "PATH", "/usr/bin:/bin"]
+    cmd = [bwrap, "--ro-bind", "/", "/", "--proc", "/proc", "--dev", "/dev",
+           "--tmpfs", "/home",
+           "--tmpfs", "/tmp",
+           "--unshare-net", "--unshare-pid",
+           "--die-with-parent",
+           "--clearenv"] + env_allow
+    if os.path.isdir(ws):
+        cmd += ["--bind", ws, ws]
+    # The operator-chosen CLI executable (and its realpath) must be visible;
+    # /home is hidden by tmpfs, so re-expose exactly those files read-only.
+    # This is controller-owned (never plan-supplied), so it cannot widen scope.
+    for p in {os.path.abspath(argv[0]), os.path.realpath(argv[0])}:
+        if p.startswith("/home/") and os.path.isfile(p):
+            cmd += ["--ro-bind", p, p]
+    if os.environ.get("FORGE_BENCH_TRANSPORT") == "fake":
+        cmd += ["--setenv", "FORGE_BENCH_TRANSPORT", "fake"]
+        # fake transport is a deterministic fixture peer that applies a
+        # corpus solution overlay; expose the corpus read-only for it ONLY
+        # (controller-set env, never plan-set; production transport is real).
+        fx = os.environ.get("FORGE_BENCH_FIXTURE_DIR")
+        if fx and os.path.isdir(fx):
+            cmd += ["--ro-bind", fx, fx]
+            cmd += ["--setenv", "FORGE_BENCH_FIXTURE_DIR", fx]
+    # /home becomes read-only only after all binds have created their
+    # destinations (bwrap mkdir's parents while the tmpfs is writable).
+    cmd += ["--remount-ro", "/home"]
+    return cmd + list(argv)
+
+
 def _find_opencode_cli():
     import glob as _glob
     path = os.environ.get("FORGE_OPENCODE_CLI")
@@ -1444,9 +1534,21 @@ class AcpAdapter:
         env.setdefault("PATH", "/usr/bin:/bin")
         proc = None
         try:
-            proc = subprocess.Popen([self.cli, "acp"], stdin=subprocess.PIPE,
+            # F13: restricted policy -> policy-aware launch (bwrap boundary).
+            # trusted-local/offline keep the plain spawn (documented).
+            rated_env = dict(env)
+            _taskw = dict(getattr(ctx, "task", {}) or {})
+            _taskw["_cwd"] = ctx.workspace
+            _rated = _policy_launch_cmd(_taskw, [self.cli, "acp"])
+            if isinstance(_rated, list):
+                spawn_argv = _rated
+            elif _rated is not None:
+                return _rated  # AdapterResult refusal (fail closed)
+            else:
+                spawn_argv = [self.cli, "acp"]
+            proc = subprocess.Popen(spawn_argv, stdin=subprocess.PIPE,
                                     stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-                                    cwd=ctx.workspace, env=env, text=True, bufsize=1,
+                                    cwd=ctx.workspace, env=rated_env, text=True, bufsize=1,
                                     start_new_session=True)
         except Exception as e:
             return AdapterResult("failed", "provider_unavailable", "acp spawn failed: " + type(e).__name__)

@@ -790,6 +790,8 @@ def _execute_live_attempt(ctx, task, planned_entry, seq, record, rec_path, work,
             rt_env[k] = os.environ[k]
     if transport_fake:
         rt_env["FORGE_BENCH_TRANSPORT"] = "fake"
+        # fixture peer needs the corpus read-only; controller-set only
+        rt_env["FORGE_BENCH_FIXTURE_DIR"] = os.path.abspath(corpus)
     rt_env.setdefault("PATH", "/usr/bin:/bin")
     capture = os.path.join(run_dir, "runtime-%s.log" % attempt_id)
     spawn_timed_out = False
