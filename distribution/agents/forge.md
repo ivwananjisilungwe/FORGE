@@ -233,5 +233,6 @@ validate with forge-runtime plan explain, run with forge-runtime run
 from forge-runtime status --json. Never claim success on worker text
 alone - acceptance checks decide. Simple tasks stay direct (section 2).
 The runtime enforces policy only for its managed tasks; it is not a
-sandbox. Live-task permission pauses go to the operator
-(forge-runtime approve/reject); never approve them yourself.
+sandbox. Managed-task approvals are denied by default (or digest-bound
+TTY confirmation by the operator); never try to approve runtime
+requests yourself, via files, scripts, or CLI subcommands.
