@@ -31,7 +31,7 @@ import sys
 import tempfile
 import time
 
-BIN_TOOLS = ["forge-state", "forge-authz", "forge-skills", "forge-runtime", "forge-context", "forge-intelligence", "forge-verify", "forge-interact", "forge-bench"]
+BIN_TOOLS = ["forge-state", "forge-authz", "forge-skills", "forge-runtime", "forge-context", "forge-intelligence", "forge-verify", "forge-interact", "forge-bench", "forge", "forge-doctor"]
 STATE_DIR = ".forge"
 
 
@@ -99,9 +99,12 @@ def build_plan(source):
     readme = os.path.join(source, "README.md")
     if os.path.isfile(readme):
         plan.append((readme, os.path.join("forge", "README.md")))
+    version_file = os.path.join(repo_root(), "VERSION")
+    if os.path.isfile(version_file):
+        plan.append((version_file, os.path.join("forge", "VERSION")))
     # Runtime documentation + examples ship under forge/ so installed
     # agents can discover the plan schema without the repository.
-    for rel in ("docs/runtime.md", "docs/adr-runtime.md", "docs/context.md", "docs/adr-context.md", "docs/intelligence.md", "docs/adr-intelligence.md", "docs/verify.md", "docs/interact.md", "docs/adr-interact.md", "docs/benchmark.md", "docs/adr-benchmark.md"):
+    for rel in ("docs/runtime.md", "docs/adr-runtime.md", "docs/context.md", "docs/adr-context.md", "docs/intelligence.md", "docs/adr-intelligence.md", "docs/verify.md", "docs/interact.md", "docs/adr-interact.md", "docs/benchmark.md", "docs/adr-benchmark.md", "docs/developer-experience.md", "docs/adr-developer-experience.md"):
         doc = os.path.join(repo_root(), rel)
         if os.path.isfile(doc):
             plan.append((doc, os.path.join("forge", rel)))
@@ -300,6 +303,13 @@ def do_uninstall(opts):
                 except OSError:
                     break
                 d = os.path.dirname(d)
+        # remove the owned state dir only when it is empty; never delete
+        # user content that may live alongside it
+        state_dir = os.path.join(opts["dest"], STATE_DIR)
+        try:
+            os.rmdir(state_dir)
+        except OSError:
+            pass
     payload = {"command": "uninstall", "dest": opts["dest"], "dry_run": opts["dry_run"], "removed": removed, "kept": kept}
     emit(opts, payload, "uninstalled " + str(len(removed)) + " files; kept " + str(len(kept)) + " (modified/missing)")
     return 0

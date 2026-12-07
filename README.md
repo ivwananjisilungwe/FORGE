@@ -4,8 +4,10 @@ Adaptive, resource-efficient, evidence-driven AI software engineering agent
 built on OpenCode.
 
 Publisher: Ivwananji Technologies
-Proposed remote: github.com/ivwananjisilungwe/forge (not yet created)
-Status: 0.1.0-alpha.1 portable core (Phase 02). See CHANGELOG.md.
+Repository: github.com/ivwananjisilungwe/FORGE
+Status: 0.9.0-alpha.1 developer-experience preview (development branch;
+not yet release-qualified). Published releases: v0.1.0-alpha.1,
+v0.2.0-alpha.1. See CHANGELOG.md.
 
 ## What FORGE is
 
@@ -18,25 +20,34 @@ Status: 0.1.0-alpha.1 portable core (Phase 02). See CHANGELOG.md.
   advisory vs enforced labelling, provider-independent configuration.
 - Lightweight stdlib-only tools; no daemon, no database, no dashboard.
 
-Long-term items (runtime-enforced workflow orchestration, dynamic model
-routing, budget enforcement, project-memory engine) remain future roadmap
-items and are labelled as such wherever they appear. See
-docs/compatibility-matrix.md and docs/permissions.md for what is verified
-today.
+The runtime (typed workflows), context, intelligence (routing, quota
+circuit breaker, budgets), verify (plans, evidence, gates), interaction
+(projection, watch) and benchmark engines are implemented on development
+branches with their own offline qualification evidence; see the phase
+registers and docs/compatibility-matrix.md, docs/permissions.md and
+docs/adr-developer-experience.md for exactly what is verified today.
+Live (model-dispatched) qualification evidence is quota-gated: no live
+coding, benchmark or adversarial claim is made until real dispatch
+evidence exists.
 
 ## Repository layout
 
 - distribution/ - sanitized distributable candidate: primary agent
-  (agents/forge.md), 15 specialists + 2 workers, 12 skills, and a
-  provider-independent opencode.json.example template.
-- tools/ - forge-state (checkpoints), forge-authz (advisory classifier),
-  forge-skills (skill router), forge-validate (distribution validator),
-  forge-doctor (environment detection), forge-stage (isolated staging /
-  dry-run), forge-bench (B01-B05 benchmark harness). Python/bash stdlib.
+  (agents/forge.md), specialist agents, skills, and a provider-independent
+  opencode.json.example template.
+- tools/ - stdlib-only Python tools: forge (thin developer facade),
+  forge-install/forge-stage/forge-package (install, staging, packaging),
+  forge-doctor (environment detection), forge-validate (distribution
+  validator), forge-runtime (typed workflows), forge-context,
+  forge-intelligence (routes/quota/budgets), forge-verify (plans/evidence/
+  gates), forge-interact (projection/watch), forge-bench (B01-B12 corpus
+  with live-adapter transport contract), forge-state/forge-authz/
+  forge-skills (checkpoints, advisory authz, skill router).
 - tests/ - automated tests (python3 -m unittest discover -s tests) and
-  benchmark fixtures B01-B05 with deterministic checks.
-- docs/ - capability audit, component inventory, compatibility matrix,
-  permissions model, skills provenance, benchmarks, phase reports.
+  benchmark fixtures B01-B12 with deterministic checks and a fake ACP peer
+  for transport-contract tests.
+- docs/ - ADRs, per-engine references, compatibility matrix, permissions
+  model, skills provenance, developer experience and troubleshooting.
 
 ## Install
 
@@ -62,10 +73,23 @@ Bounded repository context (offline indexing, budgeted packs, task memory):
   forge-verify status --plan PLAN_ID --root .
   forge-interact status --root .        # read-only projection (--json too)
   forge-interact watch --root . --workflow ID
+  forge readiness                       # offline first-run check (optional facade)
+  forge doctor --json                   # environment detection via forge-doctor
   forge-bench validate --root .          # offline benchmark corpus (explicit only)
   forge-bench run --tasks B01 --adapter solution --root .
 
 See docs/context.md. Context text is untrusted data, never authorization.
+
+Development status: the published releases (0.1.0-alpha.1,
+0.2.0-alpha.1) contain only the portable core. **v0.2.0-alpha.1 carries a
+known approval-integrity weakness** (writable decision files): operate it
+default-denied. The runtime/context/intelligence/verify/interaction/
+benchmark/DX engines, the approval-integrity correction (S01), and this
+developer-experience preview live on development branches and are not in
+any published release; do not expect branch capabilities from a published
+archive. Release candidates for v0.2.1/v0.3.0/v0.4.0/v0.5.0/v0.9.0 are
+withheld until their qualification gates close. See
+docs/developer-experience.md for the quickstart and honest scope.
 
 The installer never modifies your opencode.json, credentials, or unrelated
 files; every overwrite is backed up under .forge/backups/ first. After

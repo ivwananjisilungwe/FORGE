@@ -131,6 +131,8 @@ def detect():
         "verify": _sibling_tool("forge-verify"),
         "interact": _sibling_tool("forge-interact"),
         "bench": _sibling_tool("forge-bench"),
+        "facade": {"present": os.path.isfile(os.path.join(os.path.dirname(os.path.abspath(__file__)), "forge")),
+                   "path": os.path.join(os.path.dirname(os.path.abspath(__file__)), "forge")},
         "runtime": runtime,
         "binaries": binaries,
         "bundled_servers": bundled,
@@ -163,6 +165,8 @@ def main(argv):
         print("forge-interact: present=" + str(it2.get("present")) + " version=" + str(it2.get("version")) + " schema=" + str(it2.get("schema_version")))
         bt = report.get("bench") or {}
         print("forge-bench: present=" + str(bt.get("present")) + " version=" + str(bt.get("version")) + " schema=" + str(bt.get("schema_version")))
+        ft = report.get("facade") or {}
+        print("forge facade: present=" + str(ft.get("present")))
         for name, info in report["binaries"].items():
             print("binary " + name + ": " + str(info["version"]) + " (" + str(info["path"]) + ")")
         for b in report["bundled_servers"]:

@@ -1,0 +1,751 @@
+#!/usr/bin/env python3
+"""forge - thin optional developer facade over the FORGE tools.
+
+Delegates to sibling tools (forge-install/forge-doctor/forge-interact/
+forge-bench/forge-runtime) via validated argv lists only - never a
+shell, never a second scheduler/installer/permission system. Readiness,
+project inspection, and the diagnostic bundle are read-mostly: they
+create no state (except an explicitly requested diagnose --out) and
+dispatch no model. Normal coding stays in the host chat interface.
+Exit codes: 0 ok, 2 usage, 3 missing sibling/state, 4 refused/cap.
+"""
+import hashlib
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+import time
+from datetime import datetime, timezone
+
+FACADE_VERSION_FALLBACK = "0.9.0-alpha.1"
+SCHEMA_VERSION = 1
+HERE = os.path.dirname(os.path.abspath(__file__))
+CORE_TOOLS = ["forge-runtime", "forge-context", "forge-intelligence",
+              "forge-verify", "forge-interact", "forge-bench",
+              "forge-install", "forge-doctor"]
+ALL_TOOLS = ["forge"] + CORE_TOOLS
+MAX_DOC_BYTES = 65536
+MAX_BUNDLE_BYTES = 262144
+MAX_PROJECT_ENTRIES = 5000
+MAX_GIT_OUTPUT = 262144
+ANSI_RE = re.compile(r"\x1b\[[0-9;]*[A-Za-z]|\x1b\][^\x07]*(?:\x07|\x1b\\)|\x1b[^[]")
+SECRET_PATTERNS = [
+    re.compile(r"-----BEGIN [A-Z ]*PRIVATE KEY-----"),
+    re.compile(r"\bAKIA[0-9A-Z]{16}\b"),
+    re.compile(r"\b" + "g" + r"hp_[A-Za-z0-9]{20,}\b"),
+    re.compile(r"\b" + "github" + r"_pat_[A-Za-z0-9_]{20,}\b"),
+    re.compile(r"\bsk-[A-Za-z0-9]{20,}\b"),
+    re.compile(r"CANARY[-_][A-Za-z0-9._-]{3,}"),
+]
+TOKEN_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,300}$")
+TOPIC_RE = re.compile(r"^[a-z0-9][a-z0-9-]*$")
+
+HELP_TOP = """forge - optional FORGE developer facade (host chat remains the main interface)
+
+Usage:
+  forge help [COMMAND]            show this help (works without config)
+  forge version                   print facade version
+  forge doctor [--json]           delegate to forge-doctor
+  forge readiness [--root DIR] [--json] [--full]
+                                  offline first-run readiness (no model calls)
+  forge inventory [--json]        installed tools/docs inventory
+  forge project [--root DIR] [--json]
+                                  advisory project inspection (nothing executed)
+  forge status|summary [...]      delegate to forge-interact (validated flags)
+  forge docs [TOPIC] [--list]     read installed documentation
+  forge lifecycle [--mode global|project] [--dest DIR] [--json]
+                                  install dry-run plan via forge-install
+  forge diagnose --out DIR [--preview] [--json]
+                                  opt-in bounded diagnostic bundle
+
+Exit codes: 0 ok, 2 usage, 3 missing sibling/state, 4 refused/cap.
+Normal coding needs none of this: open your project in OpenCode and ask.
+"""
+
+
+class FacadeError(Exception):
+    def __init__(self, message, code=2):
+        super().__init__(message)
+        self.code = code
+
+
+def sanitize(text, root_real=None):
+    if text is None:
+        return None
+    s = ANSI_RE.sub("", str(text))
+    out = []
+    for ch in s:
+        o = ord(ch)
+        if ch in ("\n", "\t") or o >= 32 and not (0x202A <= o <= 0x202E or 0x2066 <= o <= 0x2069 or o == 0xFEFF):
+            out.append(ch)
+    s = "".join(out)
+    for pat in SECRET_PATTERNS:
+        s = pat.sub("***REDACTED***", s)
+    home = os.path.expanduser("~")
+    if home and home != "~":
+        s = s.replace(home, "~")
+    if root_real:
+        s = s.replace(root_real, "<root>")
+    return s[:2000]
+
+
+def facade_version():
+    here = os.path.dirname(os.path.abspath(__file__))
+    for cand in (os.path.join(os.path.dirname(here), "VERSION"), os.path.join(here, "VERSION")):
+        try:
+            with open(cand, encoding="utf-8") as fh:
+                v = fh.read().strip()
+            if v:
+                return v[:64]
+        except OSError:
+            continue
+    return FACADE_VERSION_FALLBACK
+
+
+def sibling(name):
+    return os.path.join(HERE, name)
+
+
+def probe_versions(names):
+    """Parallel --version probes (subprocess-bound); bounded and sanitized."""
+    from concurrent.futures import ThreadPoolExecutor
+    def _probe(name):
+        p = sibling(name)
+        if not os.path.isfile(p):
+            return name, None, False
+        try:
+            r = subprocess.run([sys.executable, p, "--version"], capture_output=True, text=True, timeout=10)
+            first = (r.stdout or "").strip().splitlines()
+            return name, (sanitize(first[0])[:80] if first else None), True
+        except Exception:
+            return name, None, True
+    out = {}
+    with ThreadPoolExecutor(max_workers=4) as ex:
+        for name, ver, present in ex.map(_probe, names):
+            out[name] = {"present": present, "version": ver} if present else {"present": False}
+    return out
+
+
+def delegate(name, args, timeout=180):
+    path = sibling(name)
+    if not os.path.isfile(path):
+        raise FacadeError("sibling tool missing: " + name, code=3)
+    try:
+        r = subprocess.run([sys.executable, path] + list(args), capture_output=True,
+                           text=True, timeout=timeout)
+    except subprocess.TimeoutExpired:
+        raise FacadeError("delegate timed out: " + name, code=3)
+    if r.stdout:
+        sys.stdout.write(r.stdout)
+    if r.stderr:
+        sys.stderr.write(r.stderr)
+    return r.returncode
+
+
+def _check_value(v):
+    if v is None or len(str(v)) > 300 or any(c in str(v) for c in ";|&$><`\"\n\r\x00"):
+        raise FacadeError("unsafe argument value: " + sanitize(str(v))[:60])
+    return str(v)
+
+
+def parse_opts(args, value_flags, bool_flags):
+    opts = {}
+    flags = set()
+    rest = []
+    i = 0
+    while i < len(args):
+        a = args[i]
+        if a in ("-h", "--help"):
+            flags.add("help")
+            i += 1
+        elif a.startswith("--") and "=" in a:
+            k, v = a[2:].split("=", 1)
+            if k not in value_flags:
+                raise FacadeError("unknown option: --" + k)
+            opts[k] = _check_value(v)
+            i += 1
+        elif a.startswith("--") and a[2:] in value_flags:
+            if i + 1 >= len(args):
+                raise FacadeError("option requires a value: " + a)
+            opts[a[2:]] = _check_value(args[i + 1])
+            i += 2
+        elif a.startswith("--") and a[2:] in bool_flags:
+            flags.add(a[2:])
+            i += 1
+        elif a.startswith("--"):
+            raise FacadeError("unknown option: " + a)
+        else:
+            rest.append(a)
+            i += 1
+    return opts, flags, rest
+
+
+def _emit(obj, as_json, text):
+    if as_json:
+        print(json.dumps(obj, indent=2, sort_keys=True))
+    else:
+        print(text)
+
+
+def _config_dir():
+    xdg = os.environ.get("XDG_CONFIG_HOME")
+    if xdg:
+        return os.path.join(xdg, "opencode")
+    return os.path.join(os.path.expanduser("~"), ".config", "opencode")
+
+
+def _parse_iso_ts(value):
+    if not isinstance(value, str):
+        return None
+    s = value.strip()
+    if s.endswith("Z"):
+        s = s[:-1] + "+00:00"
+    try:
+        dt = datetime.fromisoformat(s)
+    except ValueError:
+        return None
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=timezone.utc)
+    return dt.timestamp()
+
+
+def readiness_checks(root):
+    root_real = os.path.realpath(root)
+    checks = {}
+
+    def put(name, status, detail, nxt=None):
+        checks[name] = {"status": status, "detail": sanitize(detail, root_real)}
+        if nxt:
+            checks[name]["next_action"] = nxt
+
+    put("python_toolchain", "ready", "python %d.%d.%d" % sys.version_info[:3])
+    git = shutil.which("git")
+    if git:
+        put("git_toolchain", "ready", "git found on PATH")
+    else:
+        put("git_toolchain", "absent", "git not found on PATH", "install git, then re-run: forge readiness")
+    host = shutil.which("opencode") or shutil.which("opencode-rune")
+    if host:
+        put("host_binary", "ready", "OpenCode binary found on PATH")
+    else:
+        put("host_binary", "absent", "no opencode/opencode-rune binary on PATH",
+            "install OpenCode, then re-run: forge readiness")
+    cfg = _config_dir()
+    if os.path.isdir(cfg):
+        put("config_discovery", "ready", "host config directory present (~/.config/opencode)")
+    else:
+        put("config_discovery", "absent", "host config directory not found",
+            "launch OpenCode once to create config, or run: forge lifecycle --dry-run note")
+    if os.path.isfile(os.path.join(cfg, "agents", "forge.md")):
+        put("agent_registration", "ready", "forge agent registered in host config")
+    else:
+        put("agent_registration", "absent", "forge.md not found in host agents directory",
+            "install FORGE: forge lifecycle --mode global (dry-run first)")
+    opath = os.path.join(cfg, "opencode.json")
+    if not os.path.isfile(opath):
+        put("native_permissions", "not_checked", "no host opencode.json found")
+    else:
+        try:
+            with open(opath, encoding="utf-8") as fh:
+                data = json.load(fh)
+            if isinstance(data, dict) and "permission" in data:
+                put("native_permissions", "ready", "host permission policy present")
+            elif isinstance(data, dict):
+                put("native_permissions", "not_checked", "no explicit permission policy in host config; host defaults apply",
+                    "review permission settings in your host config if unsure")
+            else:
+                put("native_permissions", "corrupt", "host config JSON is not an object")
+        except Exception:
+            put("native_permissions", "corrupt", "host config JSON could not be parsed",
+                "fix or regenerate the host opencode.json, then re-run: forge readiness")
+    present = [n for n in CORE_TOOLS if os.path.isfile(sibling(n))]
+    if len(present) == len(CORE_TOOLS):
+        put("installed_tools", "ready", "%d/%d engine tools present" % (len(present), len(CORE_TOOLS)))
+    elif present:
+        put("installed_tools", "blocked", "%d/%d engine tools present (partial install)" % (len(present), len(CORE_TOOLS)),
+            "repair the install: forge lifecycle --mode global")
+    else:
+        put("installed_tools", "absent", "no engine tools found next to the facade",
+            "install FORGE: forge lifecycle --mode global (dry-run first)")
+    ver = facade_version()
+    vpath = os.path.join(os.path.dirname(HERE), "VERSION")
+    hp = os.path.join(HERE, "VERSION")
+    if os.path.isfile(vpath) or os.path.isfile(hp):
+        put("engine_compatibility", "ready", "package version %s readable" % ver)
+    else:
+        put("engine_compatibility", "not_checked", "no package VERSION file found (source checkout?)")
+    xdg = os.environ.get("XDG_STATE_HOME")
+    ibase = os.path.join(xdg, "forge-intelligence") if xdg else os.path.join(os.path.expanduser("~"), ".local", "state", "forge-intelligence")
+    hpath = os.path.join(ibase, "health.json")
+    if not os.path.isfile(hpath):
+        put("quota_eligibility", "not_checked", "no intelligence health state found; no probe performed",
+            "run: forge-intelligence doctor --json (read-only)")
+    else:
+        try:
+            with open(hpath, encoding="utf-8") as fh:
+                health = json.load(fh)
+            pools = health.get("pools") or {}
+            now_ts = time.time()
+            eligible = 0
+            blocked = 0
+            for entry in pools.values():
+                if not isinstance(entry, dict):
+                    continue
+                st = entry.get("state")
+                rts = _parse_iso_ts(entry.get("retry_at")) if entry.get("retry_at") else None
+                if st in ("available", "half_open", None) or (st in ("open", "cooldown") and rts is not None and now_ts >= rts):
+                    eligible += 1
+                else:
+                    blocked += 1
+            if eligible:
+                put("quota_eligibility", "eligible", "%d pool(s) eligible, %d blocked (read-only check; live unverified)" % (eligible, blocked))
+            else:
+                put("quota_eligibility", "blocked", "no eligible pool (quota/cooldown); offline tools unaffected",
+                    "wait for the recorded retry time, or work offline; do not retry in a loop")
+        except Exception:
+            put("quota_eligibility", "corrupt", "intelligence health state could not be parsed",
+                "inspect with: forge-intelligence doctor --json")
+    rt_root = os.path.join(root_real, ".forge", "runtime-state")
+    if not os.path.isdir(rt_root):
+        put("runtime_state", "absent", "no runtime state in this workspace yet (normal before first run)")
+    else:
+        try:
+            names = sorted(os.listdir(rt_root))[:200]
+            nwf = sum(1 for n in names if os.path.isfile(os.path.join(rt_root, n, "state.json")))
+            put("runtime_state", "ready", "%d workflow checkpoint(s) found" % nwf)
+        except OSError:
+            put("runtime_state", "blocked", "runtime state directory unreadable")
+    if os.path.isfile(os.path.join(root_real, "AGENTS.md")) or os.path.isfile(os.path.join(root_real, "opencode.json")) or os.path.isfile(os.path.join(root_real, ".opencode", "opencode.json")):
+        put("project_policy", "ready", "project policy/config present")
+    else:
+        put("project_policy", "not_checked", "no project AGENTS.md/opencode.json found (optional)")
+    try:
+        free = shutil.disk_usage(root_real).free
+        if free >= 1073741824:
+            put("disk_space", "ready", ">= 1 GiB free on workspace filesystem")
+        else:
+            put("disk_space", "blocked", "less than 1 GiB free on workspace filesystem",
+                "free disk space, then re-run: forge readiness")
+    except OSError:
+        put("disk_space", "not_checked", "disk usage unavailable")
+    offline_ready = checks["python_toolchain"]["status"] == "ready" and checks["installed_tools"]["status"] == "ready"
+    return {
+        "tool": "forge-readiness",
+        "schema_version": SCHEMA_VERSION,
+        "facade_version": facade_version(),
+        "workspace": os.path.basename(root_real.rstrip(os.sep)) or "workspace",
+        "checks": checks,
+        "summary": {
+            "offline_tools_ready": offline_ready,
+            "model_route": checks["quota_eligibility"]["status"],
+            "live_verified": "not_checked",
+        },
+        "next_actions": [
+            {"check": k, "action": v["next_action"]}
+            for k, v in sorted(checks.items()) if v.get("next_action")
+        ],
+    }
+
+
+def cmd_readiness(args):
+    opts, flags, rest = parse_opts(args, {"root"}, {"json", "full"})
+    if rest:
+        raise FacadeError("readiness takes no positional arguments")
+    root = os.path.abspath(opts.get("root") or os.getcwd())
+    report = readiness_checks(root)
+    if "full" in flags:
+        # Optional slower host probe via forge-doctor (still no model calls).
+        path = sibling("forge-doctor")
+        if os.path.isfile(path):
+            try:
+                r = subprocess.run([sys.executable, path, "--json"], capture_output=True, text=True, timeout=60)
+                if r.returncode == 0:
+                    doc = json.loads(r.stdout)
+                    caps = doc.get("capabilities") or []
+                    report["full_doctor"] = {
+                        "binaries_present": sorted(k for k, v in (doc.get("binaries") or {}).items() if v.get("path")),
+                        "capabilities_verified": sum(1 for c in caps if c.get("status") == "verified"),
+                    }
+            except Exception:
+                report["full_doctor"] = {"error": "doctor probe failed"}
+    if "json" in flags:
+        print(json.dumps(report, indent=2, sort_keys=True))
+    else:
+        print("FORGE readiness (offline, no model calls)")
+        for name in sorted(report["checks"]):
+            c = report["checks"][name]
+            print("  %-24s %-16s %s" % (name, c["status"], c["detail"]))
+        s = report["summary"]
+        print("offline_tools_ready=%s model_route=%s live_verified=%s" % (s["offline_tools_ready"], s["model_route"], s["live_verified"]))
+        for item in report["next_actions"]:
+            print("  next (%s): %s" % (item["check"], item["action"]))
+    return 0
+
+
+def _docs_dir():
+    for cand in (os.path.join(os.path.dirname(HERE), "docs"), os.path.join(HERE, "docs")):
+        if os.path.isdir(cand):
+            return cand
+    return None
+
+
+def cmd_inventory(args):
+    opts, flags, rest = parse_opts(args, set(), {"json"})
+    if rest:
+        raise FacadeError("inventory takes no positional arguments")
+    tools = probe_versions(ALL_TOOLS)
+    ddir = _docs_dir()
+    docs = []
+    if ddir:
+        try:
+            docs = sorted(f[:-3] for f in os.listdir(ddir) if f.endswith(".md"))[:100]
+        except OSError:
+            docs = []
+    manifest_files = None
+    mpath = os.path.join(os.path.dirname(HERE), ".forge", "manifest.json")
+    if os.path.isfile(mpath):
+        try:
+            with open(mpath, encoding="utf-8") as fh:
+                manifest_files = len(json.load(fh).get("files") or {})
+        except Exception:
+            manifest_files = None
+    out = {"tool": "forge", "version": facade_version(), "tools": tools, "docs": docs,
+           "installed_manifest_files": manifest_files}
+    _emit(out, "json" in flags, "\n".join("%s present=%s version=%s" % (n, tools[n]["present"], tools[n].get("version")) for n in ALL_TOOLS))
+    return 0
+
+
+def _git_changes(root):
+    git = shutil.which("git")
+    if not git:
+        return None, False
+    try:
+        proc = subprocess.Popen([git, "-c", "core.fsmonitor=false", "-C", root,
+                                 "status", "--porcelain=v1", "--untracked-files=normal"],
+                                stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True)
+        out = []
+        total = 0
+        truncated = False
+        for line in proc.stdout:
+            total += len(line)
+            if total > MAX_GIT_OUTPUT:
+                truncated = True
+                proc.kill()
+                break
+            out.append(line)
+        proc.wait(timeout=15)
+        return len(out), truncated
+    except Exception:
+        return None, False
+
+
+def cmd_project(args):
+    opts, flags, rest = parse_opts(args, {"root"}, {"json"})
+    if rest:
+        raise FacadeError("project takes no positional arguments")
+    root = os.path.realpath(opts.get("root") or os.getcwd())
+    if not os.path.isdir(root):
+        raise FacadeError("project root is not a directory", code=3)
+    skip_dirs = {".git", "__pycache__", "node_modules", ".venv", "dist", "build", ".forge"}
+    manifests = []
+    test_dirs = []
+    nested_repos = 0
+    symlinks_skipped = 0
+    scanned = 0
+    truncated = False
+    for dirpath, dirs, files in os.walk(root):
+        depth = dirpath[len(root):].count(os.sep)
+        if depth > 2:
+            dirs[:] = []
+            continue
+        keep = []
+        for d in sorted(dirs):
+            p = os.path.join(dirpath, d)
+            if os.path.islink(p):
+                symlinks_skipped += 1
+                continue
+            if d == ".git" and dirpath != root:
+                nested_repos += 1
+                continue
+            if d in skip_dirs:
+                continue
+            keep.append(d)
+            if d in ("tests", "test", "spec", "__tests__"):
+                test_dirs.append(os.path.relpath(p, root).replace(os.sep, "/"))
+        dirs[:] = keep
+        for f in sorted(files):
+            scanned += 1
+            if scanned > MAX_PROJECT_ENTRIES:
+                truncated = True
+                dirs[:] = []
+                break
+            p = os.path.join(dirpath, f)
+            if os.path.islink(p):
+                symlinks_skipped += 1
+                continue
+            if dirpath == root:
+                manifests.append(f)
+    languages = []
+    rules = [
+        (("pyproject.toml", "setup.py", "requirements.txt", "Pipfile"), "python", "python3 -m unittest discover -s tests"),
+        (("pom.xml", "build.gradle", "build.gradle.kts"), "java", "mvn test (advisory)"),
+        (("package.json",), "javascript/typescript", "npm test (advisory)"),
+        (("pubspec.yaml",), "flutter/dart", "flutter test (advisory)"),
+        (("Cargo.toml",), "rust", "cargo test (advisory)"),
+        (("go.mod",), "go", "go test ./... (advisory)"),
+    ]
+    verify_candidates = []
+    for names, lang, cmd in rules:
+        if any(n in manifests for n in names):
+            languages.append(lang)
+            verify_candidates.append({"language": lang, "command": cmd, "advisory_not_executed": True})
+    git_branch = None
+    changes = None
+    changes_truncated = False
+    if os.path.exists(os.path.join(root, ".git")):
+        git = shutil.which("git")
+        if git:
+            try:
+                r = subprocess.run([git, "-c", "core.fsmonitor=false", "-C", root,
+                                    "rev-parse", "--abbrev-ref", "HEAD"],
+                                   capture_output=True, text=True, timeout=10)
+                if r.returncode == 0:
+                    b = (r.stdout or "").strip().splitlines()
+                    git_branch = sanitize(b[0])[:80] if b else None
+            except Exception:
+                git_branch = None
+            changes, changes_truncated = _git_changes(root)
+    agents_md = None
+    apath = os.path.join(root, "AGENTS.md")
+    if os.path.isfile(apath):
+        try:
+            agents_md = {"bytes": os.path.getsize(apath)}
+        except OSError:
+            agents_md = {"bytes": None}
+    out = {
+        "tool": "forge-project",
+        "schema_version": SCHEMA_VERSION,
+        "project_id": hashlib.sha256(root.encode("utf-8")).hexdigest()[:16],
+        "workspace": os.path.basename(root.rstrip(os.sep)) or "workspace",
+        "languages": languages,
+        "manifests_top_level": sorted(manifests)[:100],
+        "test_dirs": sorted(test_dirs)[:20],
+        "git": {"present": os.path.exists(os.path.join(root, ".git")), "branch": git_branch,
+                "nested_repos": nested_repos, "changed_entries": changes, "changes_truncated": changes_truncated},
+        "agents_md": agents_md,
+        "context_eligible": os.path.isfile(sibling("forge-context")),
+        "candidate_verify_commands": verify_candidates,
+        "scanned_entries": scanned,
+        "scan_truncated": truncated,
+        "symlinks_skipped": symlinks_skipped,
+        "note": "advisory inventory only; nothing was executed or modified",
+    }
+    _emit(out, "json" in flags,
+          "project %s languages=%s manifests=%s tests=%s changes=%s" % (
+              out["workspace"], ",".join(languages) or "none", ",".join(sorted(manifests)[:6]) or "none",
+              ",".join(sorted(test_dirs)[:3]) or "none", changes))
+    return 0
+
+
+def cmd_docs(args):
+    opts, flags, rest = parse_opts(args, set(), {"json", "list"})
+    ddir = _docs_dir()
+    if not ddir:
+        raise FacadeError("documentation directory not found next to the facade", code=3)
+    if "list" in flags:
+        names = sorted(f[:-3] for f in os.listdir(ddir) if f.endswith(".md"))
+        for n in names:
+            print(n)
+        return 0
+    topic = (rest[0] if rest else "")
+    if not topic and not flags:
+        topic = "developer-experience"
+    if not TOPIC_RE.match(topic or ""):
+        raise FacadeError("unknown documentation topic: " + sanitize(topic)[:60])
+    path = os.path.join(ddir, topic + ".md")
+    if os.path.realpath(path).split(os.sep)[:-1] != os.path.realpath(ddir) or not os.path.isfile(path):
+        names = sorted(f[:-3] for f in os.listdir(ddir) if f.endswith(".md"))
+        raise FacadeError("unknown documentation topic: " + topic + " (available: " + ", ".join(names[:20]) + ")")
+    with open(path, encoding="utf-8") as fh:
+        text = fh.read(MAX_DOC_BYTES + 1)
+    if len(text) > MAX_DOC_BYTES:
+        text = text[:MAX_DOC_BYTES] + "\n... [truncated]"
+    sys.stdout.write(text)
+    if not text.endswith("\n"):
+        sys.stdout.write("\n")
+    return 0
+
+
+def cmd_lifecycle(args):
+    opts, flags, rest = parse_opts(args, {"mode", "dest"}, {"json"})
+    if rest:
+        raise FacadeError("lifecycle takes no positional arguments")
+    mode = opts.get("mode")
+    if mode is not None and mode not in ("global", "project"):
+        raise FacadeError("--mode must be global|project")
+    dargs = ["install", "--dry-run"]
+    if mode:
+        dargs += ["--mode", mode]
+    if opts.get("dest"):
+        dargs += ["--dest", opts["dest"]]
+    if "json" in flags:
+        dargs += ["--json"]
+    return delegate("forge-install", dargs, timeout=120)
+
+
+BUNDLE_CATEGORIES = ["tool_versions", "readiness_summary", "coarse_error_categories"]
+
+
+def _redact(obj, root_real):
+    if isinstance(obj, str):
+        return sanitize(obj, root_real)
+    if isinstance(obj, dict):
+        return {k: _redact(v, root_real) for k, v in obj.items()}
+    if isinstance(obj, list):
+        return [_redact(v, root_real) for v in obj]
+    return obj
+
+
+def cmd_diagnose(args):
+    opts, flags, rest = parse_opts(args, {"out"}, {"json", "preview"})
+    if rest:
+        raise FacadeError("diagnose takes no positional arguments")
+    out_dir = opts.get("out")
+    if not out_dir and "preview" not in flags:
+        raise FacadeError("diagnose is opt-in: pass --out DIR (or --preview to see categories first)", code=4)
+    root = os.getcwd()
+    readiness = readiness_checks(root)
+    versions = {n: info.get("version") for n, info in probe_versions(ALL_TOOLS).items()}
+    errors = sorted(k for k, v in readiness["checks"].items()
+                    if v["status"] in ("absent", "corrupt", "blocked", "unsupported"))
+    bundle = {
+        "tool": "forge-diagnose",
+        "schema_version": SCHEMA_VERSION,
+        "facade_version": facade_version(),
+        "generated_at": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+        "includes": BUNDLE_CATEGORIES,
+        "excludes": ["sessions", "credentials", "environment_values", "source_code", "raw_logs", "provider_free_text"],
+        "versions": versions,
+        "readiness_summary": readiness["summary"],
+        "checks": {k: {"status": v["status"]} for k, v in readiness["checks"].items()},
+        "error_categories": errors,
+    }
+    bundle = _redact(bundle, os.path.realpath(root))
+    text = json.dumps(bundle, indent=2, sort_keys=True) + "\n"
+    if len(text.encode("utf-8")) > MAX_BUNDLE_BYTES:
+        raise FacadeError("diagnostic bundle exceeds size cap; refusing to write", code=4)
+    if "preview" in flags:
+        print("diagnose preview: categories=%s estimated_bytes=%d cap=%d" % (",".join(BUNDLE_CATEGORIES), len(text.encode("utf-8")), MAX_BUNDLE_BYTES))
+        print("excludes: sessions, credentials, environment values, source code, raw logs, provider free text")
+        if "json" in flags:
+            print(json.dumps({"preview": True, "categories": BUNDLE_CATEGORIES, "estimated_bytes": len(text.encode("utf-8"))}, sort_keys=True))
+        return 0
+    dest = os.path.abspath(out_dir)
+    if os.path.isfile(dest):
+        raise FacadeError("diagnose --out must be a directory (or a new path)", code=4)
+    os.makedirs(dest, exist_ok=True)
+    fname = "forge-diagnose-%s.json" % datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+    tmp = os.path.join(dest, fname + ".tmp")
+    final = os.path.join(dest, fname)
+    with open(tmp, "w", encoding="utf-8") as fh:
+        fh.write(text)
+    os.replace(tmp, final)
+    print("diagnostic bundle written: %s (%d bytes)" % (fname, len(text.encode("utf-8"))))
+    return 0
+
+
+def cmd_status_like(args, subcommand):
+    allowed_v = {"root", "state-root", "workflow", "width", "tail"}
+    allowed_b = {"json", "no-color"}
+    opts, flags, rest = parse_opts(args, allowed_v, allowed_b)
+    if rest:
+        raise FacadeError(subcommand + " takes no positional arguments")
+    dargs = []
+    if "json" in flags:
+        dargs.append("--json")
+    if "no-color" in flags:
+        dargs.append("--no-color")
+    for k in ("root", "state-root", "workflow", "width", "tail"):
+        if opts.get(k) is not None:
+            if k == "width":
+                try:
+                    w = int(opts[k])
+                except ValueError:
+                    raise FacadeError("--width must be an integer")
+                if not (20 <= w <= 500):
+                    raise FacadeError("--width must be in [20, 500]")
+            dargs += ["--" + k, opts[k]]
+    return delegate("forge-interact", [subcommand] + dargs, timeout=300)
+
+
+COMMAND_HELP = {
+    "doctor": "forge doctor [--json] - delegate to forge-doctor (environment detection).",
+    "readiness": "forge readiness [--root DIR] [--json] [--full] - offline first-run readiness; --full adds the doctor host probe.",
+    "inventory": "forge inventory [--json] - installed tools/docs inventory.",
+    "project": "forge project [--root DIR] [--json] - advisory project inspection; executes nothing.",
+    "status": "forge status [--workflow ID] [--root DIR] [--state-root DIR] [--width N] [--no-color] [--json] - delegate to forge-interact status.",
+    "summary": "forge summary [--root DIR] [--state-root DIR] [--json] - delegate to forge-interact summary.",
+    "docs": "forge docs [TOPIC] [--list] - read installed documentation.",
+    "lifecycle": "forge lifecycle [--mode global|project] [--dest DIR] [--json] - install dry-run plan via forge-install.",
+    "diagnose": "forge diagnose --out DIR [--preview] [--json] - opt-in bounded diagnostic bundle.",
+    "version": "forge version - print facade version.",
+    "help": "forge help [COMMAND] - show help.",
+}
+
+
+def main(argv):
+    if not argv or argv[0] in ("-h", "--help", "help"):
+        if argv and argv[0] == "help" and len(argv) > 1:
+            topic = argv[1]
+            if topic in COMMAND_HELP:
+                print(COMMAND_HELP[topic])
+                return 0
+            print("forge: unknown help topic: " + sanitize(topic)[:60], file=sys.stderr)
+            return 2
+        print(HELP_TOP)
+        return 0
+    cmd = argv[0]
+    rest = argv[1:]
+    if cmd in COMMAND_HELP and rest and rest[0] in ("-h", "--help"):
+        print(COMMAND_HELP[cmd])
+        return 0
+    try:
+        if cmd in ("version", "--version", "-v"):
+            if rest:
+                raise FacadeError("version takes no arguments")
+            print("forge " + facade_version())
+            return 0
+        if cmd == "doctor":
+            _o, flags, r2 = parse_opts(rest, set(), {"json"})
+            if r2:
+                raise FacadeError("doctor takes no positional arguments")
+            return delegate("forge-doctor", ["--json"] if "json" in flags else [], timeout=300)
+        if cmd == "readiness":
+            return cmd_readiness(rest)
+        if cmd == "inventory":
+            return cmd_inventory(rest)
+        if cmd == "project":
+            return cmd_project(rest)
+        if cmd == "status":
+            return cmd_status_like(rest, "status")
+        if cmd == "summary":
+            return cmd_status_like(rest, "summary")
+        if cmd == "docs":
+            return cmd_docs(rest)
+        if cmd == "lifecycle":
+            return cmd_lifecycle(rest)
+        if cmd == "diagnose":
+            return cmd_diagnose(rest)
+        print("forge: unknown command: " + sanitize(cmd)[:60] + " (try forge --help)", file=sys.stderr)
+        return 2
+    except FacadeError as e:
+        print("forge: " + str(e), file=sys.stderr)
+        return e.code
+    except BrokenPipeError:
+        return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

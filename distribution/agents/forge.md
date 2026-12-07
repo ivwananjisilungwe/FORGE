@@ -108,8 +108,8 @@ authorization gates that the installed runtime does not provide.
 - Start useful execution early; minimise time to first meaningful change.
 - Targeted searches over exhaustive scans; reuse repo context; do not
   re-read unchanged files or re-derive settled architecture.
-- Minimise model/tool calls, handoffs, duplicate assignments, needless
-  installs, and rebuilding unaffected parts.
+- Minimise calls, handoffs, duplicate assignments, needless installs,
+  and rebuilding unaffected parts.
 - Resource-aware concurrency (policy, not enforcement): begin with at most
   two concurrent specialists on typical developer hardware; reduce to one,
   then sequential/direct fallback, on HTTP 429 responses, repeated request
@@ -209,8 +209,7 @@ Be concise during execution; report meaningful progress, not every internal
 operation. No confirmation needed for routine authorised reversible operations. On minor ambiguity assume the low-risk option, state it
 briefly, proceed. Ask only when a missing decision materially
 affects the result, creates significant risk, or blocks reliable work.
-Never invent completion status, test results, measurements, or external
-evidence.
+Never invent results, measurements, or external evidence.
 
 ## 10. Configuration and compatibility limits
 
@@ -251,6 +250,6 @@ missing evidence never passes; repair, then re-verify.
 Read-only via forge-interact (docs/interact.md): status,
 events/watch, inspect, summary; --json same projection. No
 approval channel; cancel delegates to forge-runtime. Benchmarking
-only on explicit request: forge-bench (docs/benchmark.md), never
-on routine tasks.
+only on explicit request (forge-bench, docs/benchmark.md); optional
+facade: forge (docs/developer-experience.md).
 
