@@ -82,3 +82,34 @@ Patterns are enforced only where the runtime checks them; this is not an
 OS sandbox. Live cancellation is best-effort via ACP session/cancel plus
 owned-process termination. Costs are recorded only when the provider
 reports them; otherwise they remain explicitly unknown.
+
+## Adaptive concurrency and non-blocking coordination (P11X)
+
+Concurrency is adaptive: an explicit `limits.max_parallel` (1-16) is a hard
+operator upper bound and legacy cap-1/2 plans keep their exact semantics.
+Without an explicit cap the controller starts conservatively at 2, scales up
+one step per completed batch while queued work exists and resources are
+healthy (host ceiling 8 on this laptop class, absolute ceiling 16), and scales
+down by ceasing admissions under load/memory/disk pressure - it never cancels
+running work to shrink. Every scale decision is recorded in the workflow state
+(`adaptive.scale_events`) with its reason; `adaptive.final_cap` is reported.
+Tasks without declared write scopes remain conservatively serialized.
+
+Non-blocking coordination (real process lifecycle, not a shell "&"):
+
+    forge-runtime run --plan P --workspace W --state-root S --detach
+        # durably admits an owned coordinator; prints a handle
+        # {workflow_id, coordinator{pid,start_ticks,plan_digest}, state, log}
+    forge-runtime collect --state-root S --workflow ID --json
+        # non-blocking snapshot (exit 3 = partial, nothing completed yet)
+    forge-runtime wait --state-root S --workflow ID [--any] [--timeout N] --json
+        # bounded; waits for one completed task (--any) or the workflow;
+        # exponential backoff, no busy spin; deadline returns typed partial
+    forge-runtime cancel --state-root S --workflow ID
+    forge-runtime resume --plan P --workspace W --state-root S
+
+The coordinator is identified by pid + kernel start time (forged or recycled
+pid records are rejected). Cancellation uses the existing cancel.request file;
+the coordinator's deadline comes from the plan. The primary agent keeps
+working while workers run; results are integrated as dependencies complete
+(no all-worker barrier).

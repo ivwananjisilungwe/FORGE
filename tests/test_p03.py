@@ -99,7 +99,7 @@ class TestValidation(RuntimeCase):
         t = base_task("a"); t["adapter"] = "acp"; t["action"] = {"kind": "prompt", "text": "hi"}
         t["model"] = "some-paid/model"
         cases.append(plan([t]))  # paid model with zero cap
-        cases.append(plan([base_task("a")], limits={"max_parallel": 9}))  # cap above hard max
+        cases.append(plan([base_task("a")], limits={"max_parallel": 17}))  # above absolute ceiling 16
         for i, bad in enumerate(cases):
             r = run_cli(["plan", "explain", "--plan", self.write_plan(bad, "bad%d.json" % i), "--json"])
             self.assertEqual(r.returncode, 2, "case %d accepted: %s" % (i, r.stdout))
@@ -124,7 +124,15 @@ class TestStrategy(RuntimeCase):
     def test_concurrent_independent(self):
         s = self.explain(plan([base_task("a"), base_task("b"), base_task("c")]))
         self.assertEqual(s["strategy"], "concurrent")
-        self.assertEqual(s["cap"], 2)
+        # P11X: the strategy reports the upper bound (width, host ceiling);
+        # the adaptive controller admits conservatively from 2.
+        self.assertEqual(s["cap"], 3)
+
+    def test_explicit_legacy_caps_retained(self):
+        for cap in (1, 2):
+            s = self.explain(plan([base_task("a"), base_task("b"), base_task("c")],
+                                  limits={"max_parallel": cap}))
+            self.assertEqual(s["cap"], cap)
 
     def test_conflicting_writes_sequential(self):
         a = base_task("a"); b = base_task("b")
@@ -152,8 +160,10 @@ class TestScheduler(RuntimeCase):
         elapsed = time.monotonic() - start
         self.assertEqual(r.returncode, 0, r.stderr + r.stdout)
         st = self.load_state()
-        self.assertEqual(st["peak_active_workers"], 2)
-        self.assertLess(elapsed, 3.4)  # sequential would be >= 3.6s of sleep alone
+        # P11X adaptive admission: at least 2 overlap, at most the width 3
+        self.assertGreaterEqual(st["peak_active_workers"], 2)
+        self.assertLessEqual(st["peak_active_workers"], 3)
+        self.assertLess(elapsed, 3.6)  # sequential lower bound is 3.6s of sleep: passing proves overlap
         for tid in ("a", "b", "c"):
             self.assertEqual(st["tasks"][tid]["status"], "succeeded")
 
