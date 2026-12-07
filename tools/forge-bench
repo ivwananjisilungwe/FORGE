@@ -712,6 +712,19 @@ def _execute_live_attempt(ctx, task, planned_entry, seq, record, rec_path, work,
             return _gate("blocked", "unknown_route")
         if not _decide_gate(ctx, task, route_id, cap, run_dir, attempt_id):
             return _gate("blocked", "no_eligible_route")
+    sec_profile_path = ctx.get("security_profile")
+    if sec_profile_path:
+        try:
+            import importlib.machinery as _mach
+            _pol = os.path.join(os.path.dirname(os.path.abspath(__file__)), "forge-policy")
+            _pmod = _mach.SourceFileLoader("forge_policy_b", _pol).load_module()
+            with open(sec_profile_path, encoding="utf-8") as _fh:
+                _sec = json.load(_fh)
+            _pmod.validate_profile(_sec, "security_profile")
+            if not _pmod._profile_supported(_sec["name"], _pmod._capability_probe()):
+                return _gate("blocked", "security_profile_unsupported")
+        except Exception as e:
+            return _gate("blocked", "security_profile_invalid")
     # Dispatch preparation: fixture problems fail closed before any spawn.
     fixture_problems = _fixture_problems(os.path.join(corpus, task["workload"], "fixture"))
     if fixture_problems:
@@ -759,6 +772,12 @@ def _execute_live_attempt(ctx, task, planned_entry, seq, record, rec_path, work,
     if route_id:
         limits["intelligence"] = {"enabled": True}
     plan = {"schema_version": 1, "workflow_id": wf_id, "limits": limits, "tasks": [worker]}
+    if ctx.get("security_profile"):
+        try:
+            with open(ctx["security_profile"], encoding="utf-8") as _fh:
+                plan["security_profile"] = json.load(_fh)
+        except Exception:
+            return _gate("blocked", "security_profile_invalid")
     plan_path = os.path.join(run_dir, "runtime-plan-%s.json" % attempt_id)
     _atomic_write_json(plan_path, plan)
     rt_state_root = os.path.join(run_dir, "runtime-state")
@@ -1292,6 +1311,7 @@ def _ctx(opts, args_adapter=None):
         "live_model": opts.get("model"),
         "live_cost_cap": _live_cap(opts),
         "fake_mode": opts.get("fake-mode", "solution"),
+        "security_profile": opts.get("security-profile"),
     }
 
 

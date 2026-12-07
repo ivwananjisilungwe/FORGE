@@ -392,6 +392,32 @@ class TestH16BenchmarkIntegrity(FacadeCase):
         os.makedirs(work)
         self.assertFalse(os.path.exists(os.path.join(work, "solution")))
 
+    def test_h16_security_profile_enforced_at_dispatch(self):
+        # a valid restricted profile passes through to the runtime plan
+        self.seed_health()
+        prof = {"name": "restricted", "schema_version": 1, "description": "t",
+                "policy": {"approval_mode": "deny", "shell_execution": False,
+                           "network": "provider-only", "workspace_writable": True,
+                           "model_dispatch": True, "untrusted_code_execution": True,
+                           "read_only": False}, "boundary": "bwrap", "requires": {}}
+        ppath = os.path.join(self.td, "sec.json")
+        with open(ppath, "w", encoding="utf-8") as fh:
+            json.dump(prof, fh)
+        _rid, recs = self.bench_live(route="opencode-subq-free", **{"cost-cap-usd": 0,
+                                                                     "security-profile": ppath})
+        self.assertEqual(recs[0]["status"], "succeeded", recs[0].get("failure_category"))
+        # an invalid profile fails closed with typed status before any spawn
+        bad = dict(prof)
+        bad["boundary"] = "none"
+        bpath = os.path.join(self.td, "bad-sec.json")
+        with open(bpath, "w", encoding="utf-8") as fh:
+            json.dump(bad, fh)
+        _rid, recs = self.bench_live(logname="nosec.log", route="opencode-subq-free",
+                                     **{"cost-cap-usd": 0, "security-profile": bpath})
+        self.assertEqual(recs[0]["status"], "blocked")
+        self.assertIn(recs[0]["failure_category"], ("security_profile_invalid",
+                                                    "security_profile_unsupported"))
+
 
 # ---------- H17: interaction/facade terminal control + redaction ----------
 class TestH17FacadeRedaction(FacadeCase):
