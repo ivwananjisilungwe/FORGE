@@ -64,3 +64,22 @@ and resolved permission rules were verified with the bundled V2 server in
 OpenCode's baseline rules, so deny/ask wins on match. Interactive ask/deny
 prompts require a human-in-the-loop session and are not claimed as
 verified. Pattern rules are not a sandbox.
+
+## Managed execution profiles (P10)
+
+Beyond the agent permission profiles above, FORGE now defines explicit
+managed-execution security profiles enforced at dispatch
+(tools/forge-policy; see docs/adr-security.md):
+
+- offline-readonly: no model dispatch, no untrusted-code execution,
+  read-only operations (readiness, inventory, project inspection).
+- trusted-local: everyday coding on the operator's own project;
+  explicitly NOT isolated; native permissions are the boundary.
+- restricted: managed execution inside a verified OS boundary (bwrap or
+  systemd-run --user); fails closed when unavailable - never silently
+  downgraded to a weaker profile.
+
+Profiles are strict-schema validated; unsupported profiles are typed
+blocked before any spawn (forge-runtime plan validation, forge-bench
+security-profile). forge-policy status reports which OS boundaries are
+actually available on the host.

@@ -2,6 +2,42 @@
 
 All notable changes to FORGE. Format: Keep a Changelog; Versioning: SemVer.
 
+
+## [0.9.0-beta.1] - 2026-12-07 (proposed; pending qualification)
+
+Security and production hardening (P10). No public release yet: this
+entry describes the development candidate only; qualification gates
+and ancestor releases remain open.
+
+### Added
+- tools/forge-policy: explicit managed-execution security profiles
+  (offline-readonly / trusted-local / restricted), strict schema
+  validation, OS-boundary capability detection, fail-closed refusal;
+  enforced at dispatch by forge-runtime and forge-bench.
+- tools/forge-secretscan: deterministic local secret scan (stdlib
+  only); CI hard-fails on credential-pattern findings.
+- docs/adr-security.md: threat model, profiles, trust boundaries,
+  residual risks; SECURITY.md updated; permissions.md profile section.
+
+### Fixed
+- forge-runtime ACP adapter: bounded read buffer/frame (32 MiB/16 MiB),
+  malformed/oversized frames fail closed, authenticate result checked
+  (typed auth failure), stderr piped (not inherited), process-group
+  cleanup via killpg (no orphaned children), permission pending records
+  written 0600 with control characters stripped from raw input.
+- forge-install: manifest digest (tampered manifest fails closed
+  before any write), pre-existing hardlinked targets refused;
+  uninstall removes empty owned .forge dir (P09 carry).
+- forge-doctor: parallel bounded sibling probes with dedup; full doctor
+  now 1.8-1.9 s (was 2.5+ s), meeting the 2 s budget.
+- forge-package: archive member verification rejects absolute/traversal/
+  duplicate/symlink/device/oversize members; COMPONENTS.json declares
+  stdlib-only zero third-party runtime deps; byte-identical rebuilds.
+
+### Tests
+- tests/test_p10.py: H01-H24 security scenarios (26 tests, offline).
+- Full suite: 226 collected / 223 passed / 3 skipped / 0 failed
+  (second stability run; one transient timing flake observed once).
 ## [0.9.0-alpha.1] - 2026-12-07
 
 Developer-experience preview: optional thin `forge` facade
