@@ -133,9 +133,14 @@ Example (synthetic fixture output, not agent performance):
   no model's coding ability. Live track A/B/C/D results are
   reported only from genuine matched runs (currently BLOCKED on
   free-provider quota; see the P08 report).
-- The live adapter in this build records eligibility (pool health)
-  and returns BLOCKED/NOT RUN without dispatch; genuine live runs
-  go through forge-runtime managed tasks under the protocol above.
+- The live adapter delegates dispatch to forge-runtime over ACP
+  (route-bound via intelligence decide + atomic reservation at
+  dispatch, or an explicit zero-cost-allowlist model), deny-by-
+  default permissions, independent oracle evaluation afterwards.
+  Gates run in order: pool eligibility, operator authorisation
+  (FORGE_BENCH_LIVE=1), explicit cost cap, route/model validity,
+  intelligence decide. Fake-transport runs are recorded as fixture
+  evidence with transport=fake_acp_peer, never as live.
 - Checks execute corpus code (checks.py) operator-side; user/task
   code is not sandboxed and same-UID processes are not isolated.
 - RSS is the maximum child rusage observed by the controller;

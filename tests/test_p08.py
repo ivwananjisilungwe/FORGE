@@ -521,5 +521,171 @@ class TestInstallerLifecycle(BenchCase):
         self.assertFalse(os.path.exists(installed))
 
 
+
+class TestLiveDispatch(BenchCase):
+    """P09-on-P08: real live-adapter dispatch path vs deterministic fake ACP peer.
+
+    Fake-transport evidence must never be promoted to live evidence.
+    """
+
+    PEER = os.path.join(ROOT, "tests", "fake_acp_peer.py")
+
+    def _seed_health(self, state="available", retry_at=None):
+        base = os.path.join(self.td, "xdg", "forge-intelligence")
+        os.makedirs(base, exist_ok=True)
+        health = {"schema_version": 1,
+                  "pools": {"opencode-free": {"state": state, "retry_at": retry_at,
+                                              "consecutive_failures": 0, "last_category": None}},
+                  "routes": {}}
+        with open(os.path.join(base, "health.json"), "w", encoding="utf-8") as fh:
+            json.dump(health, fh)
+
+    def _live_env(self, mode="solution", logname="fake.log", authorised=True):
+        env = {"FORGE_BENCH_TRANSPORT": "fake",
+               "FORGE_OPENCODE_CLI": self.PEER,
+               "FAKE_ACP_LOG": os.path.join(self.td, logname)}
+        if authorised:
+            env["FORGE_BENCH_LIVE"] = "1"
+        return env
+
+    def _live_run(self, mode="solution", logname="fake.log", authorised=True, **kw):
+        args = ["--tasks", kw.pop("tasks", "B01"), "--adapter", "live",
+                "--fake-mode", mode]
+        for k, v in kw.items():
+            args += ["--" + k, str(v)]
+        r, out = self.bench_json("run", "--root", self.ws, *args,
+                                 env_extra=self._live_env(mode, logname, authorised))
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        return out["run_id"], self.records(out["run_id"])
+
+    def _log_text(self, logname="fake.log"):
+        p = os.path.join(self.td, logname)
+        if not os.path.isfile(p):
+            return ""
+        return open(p, encoding="utf-8").read()
+
+    def test_dispatch_happy_route_and_model(self):
+        self._seed_health()
+        _rid, recs = self._live_run(route="opencode-subq-free", **{"cost-cap-usd": 0})
+        rec = recs[0]
+        self.assertEqual(rec["status"], "succeeded", rec)
+        self.assertEqual(rec["evidence_kind"], "fixture")  # fake transport never promoted
+        self.assertEqual(rec["transport"], "fake_acp_peer")
+        self.assertEqual(rec["tokens"], {"input": 111, "output": 22})
+        self.assertEqual(rec["cost_usd"], 0.0)
+        self.assertGreaterEqual(rec["modified_files"], 1)
+        self.assertIn("session/prompt", self._log_text())
+        # direct model path (zero-cost allowlist member)
+        _rid, recs = self._live_run(mode="solution", logname="fake2.log",
+                                    model="opencode/subq-savant-1.4-free", **{"cost-cap-usd": 0})
+        self.assertEqual(recs[0]["status"], "succeeded", recs[0])
+        self.assertEqual(recs[0]["route_id"], None)
+
+    def test_dispatch_missing_usage_stays_null(self):
+        self._seed_health()
+        _rid, recs = self._live_run(mode="solution-nousage", route="opencode-subq-free",
+                                    **{"cost-cap-usd": 0})
+        self.assertEqual(recs[0]["status"], "succeeded")
+        self.assertIsNone(recs[0]["tokens"])
+        self.assertIsNone(recs[0]["cost_usd"])
+
+    def test_quota_open_zero_dispatch(self):
+        self._seed_health(state="open", retry_at="2099-01-01T00:00:00Z")
+        _rid, recs = self._live_run(route="opencode-subq-free", **{"cost-cap-usd": 0})
+        self.assertEqual(recs[0]["status"], "blocked")
+        self.assertEqual(recs[0]["failure_category"], "quota_blocked")
+        self.assertFalse(os.path.exists(os.path.join(self.td, "fake.log")))  # peer never spawned
+
+    def test_unknown_cost_wrong_route_not_authorised(self):
+        self._seed_health()
+        _rid, recs = self._live_run(route="opencode-subq-free")
+        self.assertEqual((recs[0]["status"], recs[0]["failure_category"]), ("blocked", "unknown_cost"))
+        _rid, recs = self._live_run(logname="f2.log", model="paid/model", **{"cost-cap-usd": 0})
+        self.assertEqual(recs[0]["failure_category"], "wrong_route_unknown_cost")
+        _rid, recs = self._live_run(logname="f3.log", route="no-such-route", **{"cost-cap-usd": 0})
+        self.assertEqual(recs[0]["failure_category"], "unknown_route")
+        _rid, recs = self._live_run(logname="f4.log", authorised=False,
+                                    route="opencode-subq-free", **{"cost-cap-usd": 0})
+        self.assertEqual(recs[0]["status"], "not_run")
+        self.assertEqual(recs[0]["failure_category"], "live_not_authorised")
+        for name in ("fake.log", "f2.log", "f3.log", "f4.log"):
+            self.assertFalse(os.path.exists(os.path.join(self.td, name)), name)
+
+    def test_stale_authorization_zero_dispatch(self):
+        self._seed_health()
+        catalog = {"schema_version": 1, "routes": [{
+            "id": "stale-route", "provider": "opencode", "model": "opencode/subq-savant-1.4-free",
+            "pool": "opencode-free", "billing": {"class": "free", "evidence": "test"},
+            "authorization": {"status": "authorized", "scope": "*", "expires_at": "2020-01-01T00:00:00Z"},
+            "capabilities": {"context_tokens": None, "tools": True, "structured": False, "modalities": ["text"]},
+            "limits": {"max_cost_usd_per_task": 0},
+            "provenance": {"source": "test", "ts": "test"}}]}
+        cat_path = os.path.join(self.td, "catalog.json")
+        json.dump(catalog, open(cat_path, "w"))
+        env = self._live_env()
+        env["FORGE_INTELLIGENCE_CATALOG"] = cat_path
+        r, out = self.bench_json("run", "--root", self.ws, "--tasks", "B01", "--adapter", "live",
+                                 "--route", "stale-route", "--cost-cap-usd", "0",
+                                 env_extra=env)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        recs = self.records(out["run_id"])
+        self.assertEqual(recs[0]["status"], "blocked")
+        self.assertEqual(recs[0]["failure_category"], "no_eligible_route")
+        self.assertFalse(os.path.exists(os.path.join(self.td, "fake.log")))
+
+    def test_permission_denied_fail_closed(self):
+        self._seed_health()
+        _rid, recs = self._live_run(mode="permission", route="opencode-subq-free",
+                                    **{"cost-cap-usd": 0})
+        self.assertEqual(recs[0]["status"], "failed")
+        self.assertEqual(recs[0]["failure_category"], "permission_declined")
+        log = self._log_text()
+        self.assertIn("permission_requested", log)
+        self.assertIn("reject-once-1", log)  # deny mode selects reject_once, never allow
+
+    def test_provider_errors_typed_no_retry(self):
+        self._seed_health()
+        _rid, recs = self._live_run(mode="error429", route="opencode-subq-free",
+                                    **{"cost-cap-usd": 0})
+        self.assertEqual(len(recs), 1)  # no hidden retry
+        self.assertEqual((recs[0]["status"], recs[0]["failure_category"]), ("blocked", "quota_blocked"))
+        self.assertIsNone(recs[0]["tokens"])
+        _rid, recs = self._live_run(mode="errorauth", logname="f-auth.log",
+                                    route="opencode-subq-free", **{"cost-cap-usd": 0})
+        self.assertEqual(len(recs), 1)
+        self.assertEqual((recs[0]["status"], recs[0]["failure_category"]), ("failed", "auth"))
+
+    def _peer_processes(self):
+        hits = []
+        for pid in os.listdir("/proc"):
+            if not pid.isdigit():
+                continue
+            try:
+                with open(os.path.join("/proc", pid, "cmdline"), "rb") as fh:
+                    cmd = fh.read().decode("utf-8", "replace")
+                if "fake_acp_peer" in cmd:
+                    hits.append(pid)
+            except OSError:
+                continue
+        return hits
+
+    def test_crash_cleanup_and_hang_deadline(self):
+        self._seed_health()
+        _rid, recs = self._live_run(mode="crash", route="opencode-subq-free",
+                                    **{"cost-cap-usd": 0, "timeout-s": 10})
+        self.assertEqual(recs[0]["status"], "failed")
+        self.assertIn("crashing", self._log_text())
+        for _ in range(20):
+            if not self._peer_processes():
+                break
+            time.sleep(0.25)
+        self.assertEqual(self._peer_processes(), [])
+        _rid, recs = self._live_run(mode="hang", logname="f-hang.log",
+                                    route="opencode-subq-free", **{"cost-cap-usd": 0, "timeout-s": 2})
+        self.assertEqual(recs[0]["status"], "failed")
+        self.assertEqual(recs[0]["failure_category"], "timeout")
+        self.assertLess(recs[0]["duration_s"], 60)
+
+
 if __name__ == "__main__":
     unittest.main()
