@@ -48,14 +48,14 @@ class TestInstallerSecurity(unittest.TestCase):
         data["files"]["../outside.txt"] = "0" * 64
         data["files"]["agents/forge.md"] = "f" * 64
         json.dump(data, open(manifest, "w", encoding="utf-8"))
+        # P10: a tampered manifest (digest mismatch) fails closed before any
+        # write; uninstall refuses and no file is touched.
         r = run([sys.executable, INSTALL, "uninstall", "--dest", self.dest, "--json"])
-        self.assertEqual(r.returncode, 0, r.stderr)
-        payload = json.loads(r.stdout)
-        reasons = {k["rel"]: k["reason"] for k in payload["kept"]}
-        self.assertEqual(reasons.get("../outside.txt"), "unsafe manifest path")
-        self.assertEqual(reasons.get("agents/forge.md"), "modified since install")
+        self.assertEqual(r.returncode, 1, r.stderr)
+        self.assertIn("nothing installed", r.stderr)
         self.assertTrue(os.path.isfile(outside))
         self.assertEqual(read(outside), "keep")
+        self.assertTrue(os.path.isfile(os.path.join(self.dest, "agents", "forge.md")))
 
     def test_symlinked_parent_escape_refused(self):
         outside = os.path.join(self.td, "outside")
@@ -93,7 +93,7 @@ class TestInstallerSecurity(unittest.TestCase):
         r = self.install()
         self.assertEqual(r.returncode, 0, r.stderr)
         r = run([sys.executable, INSTALL, "status", "--dest", self.dest, "--json"])
-        self.assertEqual(json.loads(r.stdout)["ok"], 62)
+        self.assertEqual(json.loads(r.stdout)["ok"], 65)
 
     def test_provider_and_default_agent_config_preserved(self):
         os.makedirs(self.dest)

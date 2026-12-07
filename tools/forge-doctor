@@ -27,13 +27,25 @@ CAPABILITIES = [
 ]
 
 
+_VERSION_CACHE = {}
+
+
 def version_of(path):
+    """Memoized per resolved path: one invocation must never probe the
+    same binary twice (P11 doctor budget)."""
+    if not path:
+        return None
+    key = os.path.realpath(path)
+    if key in _VERSION_CACHE:
+        return _VERSION_CACHE[key]
     try:
         r = subprocess.run([path, "--version"], capture_output=True, text=True, timeout=8)
         out = (r.stdout or r.stderr or "").strip()
-        return out.splitlines()[0][:120] if out else "(no output)"
+        val = out.splitlines()[0][:120] if out else "(no output)"
     except Exception as e:
-        return "unavailable: " + type(e).__name__
+        val = "unavailable: " + type(e).__name__
+    _VERSION_CACHE[key] = val
+    return val
 
 
 def count_md(directory):
@@ -66,22 +78,28 @@ def config_summary(config_dir):
     return summary
 
 
-def _sibling_tool(name):
-    sib = os.path.join(os.path.dirname(os.path.abspath(__file__)), name)
+def _probe_sibling(sib):
+    """One bounded probe pair (--version then doctor --json) for a tool path."""
     info = {"present": False, "path": None, "version": None, "schema_version": None}
-    if os.path.isfile(sib):
-        info["present"] = True
-        info["path"] = sib
-        try:
-            import subprocess as _spx
-            v = _spx.run([sib, "--version"], capture_output=True, text=True, timeout=10)
-            info["version"] = (v.stdout or "").strip() or None
-            d = _spx.run([sib, "doctor", "--json"], capture_output=True, text=True, timeout=15)
-            if d.returncode == 0:
-                info["schema_version"] = json.loads(d.stdout).get("schema_version")
-        except Exception:
-            pass
+    if not os.path.isfile(sib):
+        return info
+    info["present"] = True
+    info["path"] = sib
+    try:
+        import subprocess as _spx
+        v = _spx.run([sib, "--version"], capture_output=True, text=True, timeout=6)
+        info["version"] = (v.stdout or "").strip() or None
+        d = _spx.run([sib, "doctor", "--json"], capture_output=True, text=True, timeout=8)
+        if d.returncode == 0:
+            info["schema_version"] = json.loads(d.stdout).get("schema_version")
+    except Exception:
+        pass
     return info
+
+
+def _sibling_tool(name):
+    """Probe one sibling tool (deduplicated by path, bounded timeout)."""
+    return _probe_sibling(os.path.join(os.path.dirname(os.path.abspath(__file__)), name))
 
 
 def detect():
@@ -92,46 +110,58 @@ def detect():
     data_dir = os.environ.get("FORGE_DOCTOR_DATA_DIR") or os.path.join(xdg_data, "opencode")
     bundled_glob = os.environ.get("FORGE_DOCTOR_BUNDLED_GLOB") or os.path.join(home, ".local", "share", "rune-opencode", "cli", "*", "opencode-cli")
     binaries = {}
-    for name in ("opencode", "opencode-rune"):
-        p = shutil.which(name)
-        binaries[name] = {"path": p, "version": version_of(p) if p else None}
     bundled = []
-    for p in sorted(glob.glob(bundled_glob)):
-        bundled.append({"path": p, "version": version_of(p)})
+    binary_paths = {name: shutil.which(name) for name in ("opencode", "opencode-rune")}
+    bundled_paths = sorted(glob.glob(bundled_glob))
     warnings = []
-    legacy = binaries["opencode"]["version"] or ""
-    if legacy.startswith("1.") and bundled:
-        warnings.append("legacy standalone CLI (1.x) coexists with bundled V2 server: do not use 1.x CLI for DB/session operations")
-    if not shutil.which("bun"):
-        warnings.append("bun not on PATH (server-provided runtime only; shell tooling must not assume bun)")
     try:
         free_gb = shutil.disk_usage(home).free / 1e9
         if free_gb < 20:
             warnings.append("low free disk: " + str(round(free_gb, 1)) + " GB")
     except Exception:
         pass
-    runtime = {"present": False, "path": None, "version": None, "schema_version": None}
-    sibling = os.path.join(os.path.dirname(os.path.abspath(__file__)), "forge-runtime")
-    if os.path.isfile(sibling):
-        runtime["present"] = True
-        runtime["path"] = sibling
-        try:
-            import subprocess as _sp
-            v = _sp.run([sibling, "--version"], capture_output=True, text=True, timeout=10)
-            runtime["version"] = (v.stdout or "").strip() or None
-            d = _sp.run([sibling, "doctor", "--json"], capture_output=True, text=True, timeout=15)
-            if d.returncode == 0:
-                runtime["schema_version"] = json.loads(d.stdout).get("schema_version")
-        except Exception:
-            pass
+    # Probe all sibling tools in parallel with bounded per-probe timeouts;
+    # each tool is probed exactly once (deduplicated by resolved path).
+    tool_names = ("forge-context", "forge-intelligence", "forge-verify",
+                  "forge-interact", "forge-bench", "forge-runtime")
+    from concurrent.futures import ThreadPoolExecutor
+    probes = {}
+    seen_paths = {}
+    with ThreadPoolExecutor(max_workers=6) as _ex:
+        futs = {}
+        for name in tool_names:
+            sib = os.path.join(os.path.dirname(os.path.abspath(__file__)), name)
+            rp = os.path.realpath(sib)
+            if rp in seen_paths:
+                futs[name] = None
+                continue
+            seen_paths[rp] = name
+            futs[name] = _ex.submit(_probe_sibling, sib)
+        for name, fut in futs.items():
+            probes[name] = fut.result() if fut is not None else dict(seen_present=False)
+        # host binary probes run in the same pool (bounded, memoized)
+        bfuts = {name: _ex.submit(version_of, p) if p else None
+                 for name, p in binary_paths.items()}
+        bundled = [{"path": p, "version": _ex.submit(version_of, p).result()}
+                   for p in bundled_paths]
+        for name, fut in bfuts.items():
+            binaries[name] = {"path": binary_paths[name],
+                              "version": fut.result() if fut is not None else None}
+    legacy = (binaries.get("opencode") or {}).get("version") or ""
+    if legacy.startswith("1.") and bundled:
+        warnings.append("legacy standalone CLI (1.x) coexists with bundled V2 server: do not use 1.x CLI for DB/session operations")
+    if not shutil.which("bun"):
+        warnings.append("bun not on PATH (server-provided runtime only; shell tooling must not assume bun)")
+    runtime = probes["forge-runtime"]
+    facade_present = os.path.isfile(os.path.join(os.path.dirname(os.path.abspath(__file__)), "forge"))
     return {
         "tool": "forge-doctor/1",
-        "context": _sibling_tool("forge-context"),
-        "intelligence": _sibling_tool("forge-intelligence"),
-        "verify": _sibling_tool("forge-verify"),
-        "interact": _sibling_tool("forge-interact"),
-        "bench": _sibling_tool("forge-bench"),
-        "facade": {"present": os.path.isfile(os.path.join(os.path.dirname(os.path.abspath(__file__)), "forge")),
+        "context": probes["forge-context"],
+        "intelligence": probes["forge-intelligence"],
+        "verify": probes["forge-verify"],
+        "interact": probes["forge-interact"],
+        "bench": probes["forge-bench"],
+        "facade": {"present": facade_present,
                    "path": os.path.join(os.path.dirname(os.path.abspath(__file__)), "forge")},
         "runtime": runtime,
         "binaries": binaries,

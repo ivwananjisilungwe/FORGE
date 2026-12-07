@@ -99,6 +99,29 @@ def handle_prompt(msg):
         send({"jsonrpc": "2.0", "id": mid, "error": {"code": -32000,
               "message": "401 authentication failed", "data": {"status": 401}}})
         return
+    if mode == "authfail":
+        # authenticate itself fails; runtime must fail closed with typed auth
+        return
+    if mode == "invalidjson":
+        sys.stdout.write("not-json{{{\n")
+        sys.stdout.flush()
+        return
+    if mode == "fragmented":
+        # deliver the prompt result in partial writes (raw-fd reader must
+        # reassemble; regression for the 2c0215c fast-peer stranding bug)
+        n = apply_solution()
+        log("solution_applied_fragmented", files=n)
+        notify_update(sid, {"sessionUpdate": "agent_message_chunk",
+                            "content": {"type": "text", "text": "fragmented worker"}})
+        raw = json.dumps({"jsonrpc": "2.0", "id": mid, "result": {"stopReason": "end_turn",
+                                                                   "usage": {"inputTokens": 7, "outputTokens": 3}}})
+        third = len(raw) // 3 + 1
+        for part in (raw[:third], raw[third:2 * third], raw[2 * third:]):
+            sys.stdout.write(part)
+            sys.stdout.flush()
+        sys.stdout.write("\n")
+        sys.stdout.flush()
+        return
     if mode == "permission":
         send({"jsonrpc": "2.0", "id": 900, "method": "session/request_permission",
               "params": {"sessionId": sid,
@@ -160,7 +183,11 @@ def main():
         if method == "initialize":
             send({"jsonrpc": "2.0", "id": mid, "result": {"protocolVersion": 1, "agentCapabilities": {}}})
         elif method == "authenticate":
-            send({"jsonrpc": "2.0", "id": mid, "result": {}})
+            if CONFIG.get("mode") == "authfail":
+                send({"jsonrpc": "2.0", "id": mid, "error": {"code": -32000,
+                      "message": "401 authentication failed", "data": {"status": 401}}})
+            else:
+                send({"jsonrpc": "2.0", "id": mid, "result": {}})
         elif method == "session/new":
             send({"jsonrpc": "2.0", "id": mid, "result": {"sessionId": "fake-session-1"}})
         elif method == "session/set_config_option":

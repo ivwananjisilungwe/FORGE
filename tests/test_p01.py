@@ -4,6 +4,7 @@ Run: python3 -m unittest discover -s tests -v
 """
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -126,7 +127,11 @@ class TestDistribution(unittest.TestCase):
                     text = open(p, encoding="utf-8", errors="ignore").read()
                     for tok in SECRET_TOKENS:
                         self.assertNotIn(tok, text, p)
-                    self.assertNotIn(HOME_MARK, text, p)
+                    # a generic OS mount point (/home in an isolation
+                    # launcher) is not a private path; a real home path
+                    # with a user component is.
+                    self.assertIsNone(re.search(r"/home/[A-Za-z0-9._-]+", text),
+                                      "personal home path in " + p)
 
 
 class TestState(unittest.TestCase):
