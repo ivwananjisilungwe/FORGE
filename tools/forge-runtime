@@ -2062,7 +2062,7 @@ def _detached_run(plan_path, workspace, state_root, as_json, force, security_pol
             return 0
         if proc.poll() is not None:
             break
-        time.sleep(0.05)
+        time.sleep(0.01)
     print("forge-runtime: detached coordinator did not admit; see " + log_path, file=sys.stderr)
     return 1
 

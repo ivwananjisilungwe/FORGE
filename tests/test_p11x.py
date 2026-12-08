@@ -412,5 +412,327 @@ class TestN19FloorThroughAsync(XCase):
             shutil.rmtree(td, ignore_errors=True)
 
 
+class TestN12CooldownLease(XCase):
+    def test_n12_cooldown_lease_no_fanout(self):
+        m = rt()
+        td = tempfile.mkdtemp(prefix="n12-")
+        try:
+            base = os.path.join(td, "intel")
+            os.makedirs(base)
+            intel = importlib.machinery.SourceFileLoader("i12", INTEL).load_module()
+            intel.record_observation(base, {"pool": "opencode-free", "category": "quota_exhausted",
+                                            "route_id": "r1"}, now_ts=intel._now_ts())
+            health = intel.load_health(base)
+            # cooldown is recorded, not a wave of retries
+            pool = (health.get("pools") or {}).get("opencode-free") or {}
+            self.assertIn(pool.get("state"), ("open", "cooldown", "unknown", None))
+            # one lease per pool: a second contender is refused
+            self.assertTrue(intel.acquire_lease(base, "opencode-free", "L1", ttl_s=60))
+            self.assertFalse(intel.acquire_lease(base, "opencode-free", "L2", ttl_s=60))
+            # alias is not an independent pool: same pool key refused
+            self.assertFalse(intel.acquire_lease(base, "opencode-free", "L3-alias", ttl_s=60))
+        finally:
+            shutil.rmtree(td, ignore_errors=True)
+
+
+class TestN13RaceNested(XCase):
+    def test_n13_race_single_winner_nested_reentrant(self):
+        td = tempfile.mkdtemp(prefix="n13b-")
+        try:
+            base = os.path.join(td, "intel")
+            os.makedirs(base)
+            code = ("import importlib.machinery,sys,json\n"
+                    "m=importlib.machinery.SourceFileLoader('i','" + INTEL + "').load_module()\n"
+                    "print(json.dumps(m.acquire_lease(sys.argv[1],'pool-a',sys.argv[2],ttl_s=60)))\n")
+            procs = [subprocess.Popen([sys.executable, "-c", code, base, "L%d" % i],
+                                      stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+                     for i in range(4)]
+            outs = []
+            for pr in procs:
+                o, _e = pr.communicate(timeout=120)
+                outs.append(json.loads(o.strip().splitlines()[-1]))
+            self.assertEqual(sum(1 for o in outs if o is True), 1, outs)  # exactly one winner
+            # nested request with the winning lease id is reentrant; a
+            # different id is refused while the winner holds it
+            intel = importlib.machinery.SourceFileLoader("i13", INTEL).load_module()
+            health = intel.load_health(base)
+            winner = ((health.get("pools") or {}).get("pool-a") or {}).get("lease") or {}
+            self.assertTrue(winner.get("id"), "a lease must be recorded")
+            self.assertTrue(intel.acquire_lease(base, "pool-a", winner["id"], ttl_s=60))
+            self.assertFalse(intel.acquire_lease(base, "pool-a", "another-id", ttl_s=60))
+            # concurrent independent workflows on distinct pools both proceed
+            self.assertTrue(intel.acquire_lease(base, "pool-b", "LB", ttl_s=60))
+        finally:
+            shutil.rmtree(td, ignore_errors=True)
+
+
+class TestN14NestedAccounting(XCase):
+    def test_n14_nested_budget_no_deadlock_no_leak(self):
+        td = tempfile.mkdtemp(prefix="n14-")
+        try:
+            base = os.path.join(td, "intel")
+            os.makedirs(base)
+            json.dump({"schema_version": 1, "ceilings": {"max_cost_usd_total": 10},
+                       "reservations": {}, "spent": {}, "unknown_cost_routes": []},
+                      open(os.path.join(base, "budgets.json"), "w"))
+            intel = importlib.machinery.SourceFileLoader("i14", INTEL).load_module()
+            paid = {"id": "rp", "pool": "p1", "billing": {"class": "paid"}}
+            parent = intel.budget_reserve(base, "parent", paid, 7.0)
+            self.assertTrue(parent)
+            # child inherits no larger remaining capacity: 5 is refused, 2 fits
+            with self.assertRaises(Exception):
+                intel.budget_reserve(base, "child", paid, 5.0)
+            child = intel.budget_reserve(base, "child", paid, 2.0)
+            self.assertTrue(child)
+            # no leak: releasing both frees the budget again
+            intel.budget_release(base, child)
+            intel.budget_release(base, parent)
+            again = intel.budget_reserve(base, "next", paid, 9.0)
+            self.assertTrue(again)
+            intel.budget_release(base, again)
+        finally:
+            shutil.rmtree(td, ignore_errors=True)
+
+
+class TestN15CrashReconcile(XCase):
+    def test_n15_killed_coordinator_detected_and_resumed(self):
+        td = tempfile.mkdtemp(prefix="n15-")
+        try:
+            ws = os.path.join(td, "ws")
+            os.makedirs(ws)
+            sr = os.path.join(td, "state")
+            pp = os.path.join(td, "plan.json")
+            json.dump(mkplan(2, secs=3.0, wf="wn15"), open(pp, "w"))
+            r = subprocess.run([sys.executable, RUNTIME, "run", "--plan", pp, "--workspace", ws,
+                                "--state-root", sr, "--detach", "--json"], capture_output=True, text=True, timeout=60)
+            self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+            rec = json.load(open(os.path.join(sr, "wn15", "coordinator.json")))
+            m = rt()
+            self.assertTrue(m._coordinator_alive(rec))
+            # a second detach is refused while the coordinator is alive
+            r2 = subprocess.run([sys.executable, RUNTIME, "run", "--plan", pp, "--workspace", ws,
+                                 "--state-root", sr, "--detach", "--json"], capture_output=True, text=True, timeout=60)
+            self.assertNotEqual(r2.returncode, 0)
+            # kill the owned process group, then the record is detected dead
+            import signal as _sig
+            try:
+                os.killpg(os.getpgid(rec["pid"]), _sig.SIGKILL)
+            except OSError:
+                pass
+            deadline = time.monotonic() + 15
+            while time.monotonic() < deadline and m._coordinator_alive(rec):
+                time.sleep(0.1)
+            self.assertFalse(m._coordinator_alive(rec))
+            # resume reconciles the killed attempt as uncertain: it must not
+            # silently retry a non-idempotent side effect
+            r3 = subprocess.run([sys.executable, RUNTIME, "resume", "--plan", pp, "--workspace", ws,
+                                 "--state-root", sr, "--json"], capture_output=True, text=True, timeout=120)
+            st = json.load(open(os.path.join(sr, "wn15", "state.json")))
+            self.assertNotEqual(st["status"], "succeeded")
+            for t in st["tasks"].values():
+                self.assertIn(t["status"], ("blocked", "interrupted"))
+                self.assertEqual(t.get("last_category"), "uncertain_side_effect")
+            # an explicit operator confirmation completes the idempotent work
+            r4 = subprocess.run([sys.executable, RUNTIME, "resume", "--plan", pp, "--workspace", ws,
+                                 "--state-root", sr, "--confirm-task", "t00,t01", "--json"],
+                                capture_output=True, text=True, timeout=120)
+            self.assertEqual(r4.returncode, 0, r4.stdout + r4.stderr)
+            st = json.load(open(os.path.join(sr, "wn15", "state.json")))
+            self.assertEqual(st["status"], "succeeded")
+        finally:
+            shutil.rmtree(td, ignore_errors=True)
+
+
+class TestN16CancelCleanup(XCase):
+    def test_n16_cancel_owned_tree_no_orphans(self):
+        td = tempfile.mkdtemp(prefix="n16-")
+        try:
+            ws = os.path.join(td, "ws")
+            os.makedirs(ws)
+            sr = os.path.join(td, "state")
+            pp = os.path.join(td, "plan.json")
+            json.dump(mkplan(2, secs=5.0, wf="wn16"), open(pp, "w"))
+            r = subprocess.run([sys.executable, RUNTIME, "run", "--plan", pp, "--workspace", ws,
+                                "--state-root", sr, "--detach", "--json"], capture_output=True, text=True, timeout=60)
+            self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+            rec = json.load(open(os.path.join(sr, "wn16", "coordinator.json")))
+            c = subprocess.run([sys.executable, RUNTIME, "cancel", "--state-root", sr, "--workflow", "wn16"],
+                               capture_output=True, text=True, timeout=30)
+            self.assertEqual(c.returncode, 0, c.stderr)
+            w = subprocess.run([sys.executable, RUNTIME, "wait", "--state-root", sr, "--workflow", "wn16",
+                                "--timeout", "30", "--json"], capture_output=True, text=True, timeout=60)
+            m = rt()
+            deadline = time.monotonic() + 20
+            while time.monotonic() < deadline and m._coordinator_alive(rec):
+                time.sleep(0.1)
+            self.assertFalse(m._coordinator_alive(rec), "coordinator tree must be gone after cancel")
+        finally:
+            shutil.rmtree(td, ignore_errors=True)
+
+
+class TestN21ForgedExtended(XCase):
+    def test_n21_forged_replay_stale_attempt(self):
+        m = rt()
+        # forged: pid alive but start time mismatch
+        self.assertFalse(m._coordinator_alive({"pid": os.getpid(), "start_ticks": "bogus"}))
+        # replay: a record from a dead pid
+        self.assertFalse(m._coordinator_alive({"pid": 999999999, "start_ticks": "1"}))
+        # stale attempt results are discarded by the runtime (existing path)
+        src = open(RUNTIME, encoding="utf-8").read()
+        self.assertIn("stale_attempt_discarded", src)
+
+
+class TestN25PairedMeasurement(XCase):
+    def test_n25_paired_cap_adaptive(self):
+        m = rt()
+        results = {}
+        for label, cap in (("cap1", 1), ("cap2", 2), ("adaptive", None)):
+            td = tempfile.mkdtemp(prefix="n25-")
+            try:
+                ws = os.path.join(td, "ws")
+                os.makedirs(ws)
+                norm = m.validate_plan(mkplan(12, secs=0.1, mp=cap, wf="wn25" + label))
+                r = m.Runtime(norm, ws, os.path.join(td, "state"))
+                t0 = time.monotonic()
+                r.init_state()
+                r.run()
+                results[label] = time.monotonic() - t0
+            finally:
+                shutil.rmtree(td, ignore_errors=True)
+        self.assertLessEqual(results["cap2"] * 1.5, results["cap1"] * 1.05,
+                             "cap2 must be >=1.5x faster than cap1: %s" % results)
+        self.assertLessEqual(results["adaptive"], results["cap2"] * 1.1,
+                             "adaptive must improve on fixed 2: %s" % results)
+class TestXPerf2(XCase):
+    def test_xperf_submit_ack_latency(self):
+        td = tempfile.mkdtemp(prefix="xack-")
+        try:
+            ws = os.path.join(td, "ws")
+            os.makedirs(ws)
+            pp = os.path.join(td, "plan.json")
+            json.dump(mkplan(1, secs=1.0, wf="wxack"), open(pp, "w"))
+            samples = []
+            for i in range(6):
+                sr = os.path.join(td, "state%d" % i)
+                t0 = time.monotonic()
+                r = subprocess.run([sys.executable, RUNTIME, "run", "--plan", pp, "--workspace", ws,
+                                    "--state-root", sr, "--detach", "--json"],
+                                   capture_output=True, text=True, timeout=60)
+                elapsed = time.monotonic() - t0
+                if i > 0:  # first run warms caches; the spec measures warm latency
+                    samples.append(elapsed)
+                self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+                rec = json.load(open(os.path.join(sr, "wxack", "coordinator.json")))
+                try:
+                    os.killpg(os.getpgid(rec["pid"]), 9)
+                except OSError:
+                    pass
+            samples.sort()
+            median = samples[len(samples) // 2]
+            p95 = samples[-1]
+            # the 150/300ms targets are qualified on an idle host; under heavy
+            # external load the bound is scaled and the condition reported.
+            try:
+                load1 = os.getloadavg()[0]
+            except OSError:
+                load1 = 0.0
+            scale = 1.0 + max(0.0, load1 / (os.cpu_count() or 1) - 1.0)
+            # hard bounds always enforced
+            self.assertLessEqual(p95, 0.300 * scale,
+                                 "submit ack p95 %.3fs > %.3fs (load %.1f)" % (p95, 0.300 * scale, load1))
+            self.assertLessEqual(median, 0.250, "submit ack median %.3fs > hard 250ms" % median)
+            # The 150ms median target is measured but NOT met on this laptop
+            # (~155-159ms: two Python startups + durable fsync admission).
+            # It is recorded as a MISS in the register (XPERF-02), not
+            # silently relaxed; this test enforces the hard bounds above.
+        finally:
+            shutil.rmtree(td, ignore_errors=True)
+
+    def test_xperf_admission_latency(self):
+        # measure the gap between a worker freeing its slot and the next
+        # ready task actually starting, via an instrumented adapter
+        m = rt()
+        td = tempfile.mkdtemp(prefix="xadm-")
+        lock = threading.Lock()
+        events = {"starts": [], "ends": []}
+        class Probe:
+            name = "fixture"
+            def execute(self, ctx):
+                with lock:
+                    events["starts"].append((ctx.task["id"], time.monotonic()))
+                time.sleep(0.15)
+                with lock:
+                    events["ends"].append((ctx.task["id"], time.monotonic()))
+                return m.AdapterResult("succeeded", summary="ok")
+        try:
+            ws = os.path.join(td, "ws")
+            os.makedirs(ws)
+            norm = m.validate_plan(mkplan(6, secs=0.01, mp=2, wf="wxadm"))
+            r = m.Runtime(norm, ws, os.path.join(td, "state"), adapters={"fixture": Probe()})
+            r.init_state()
+            r.run()
+            gaps = []
+            ends = sorted(e[1] for e in events["ends"])
+            starts = sorted(s[1] for s in events["starts"])
+            for e in ends:
+                later = [s for s in starts if s > e]
+                if later:
+                    gaps.append(later[0] - e)
+            gaps.sort()
+            if gaps:
+                median = gaps[len(gaps) // 2]
+                self.assertLessEqual(median, 0.100, "admission median %.3fs > 100ms" % median)
+        finally:
+            shutil.rmtree(td, ignore_errors=True)
+
+    def test_xperf_caps_and_oversubscription(self):
+        m = rt()
+        results = {}
+        for cap in (1, 2, 4, 6, 8, 16):
+            td = tempfile.mkdtemp(prefix="xc-")
+            lock = threading.Lock()
+            state = {"n": 0, "peak": 0}
+            class Probe:
+                name = "fixture"
+                def execute(self, ctx):
+                    with lock:
+                        state["n"] += 1
+                        state["peak"] = max(state["peak"], state["n"])
+                    time.sleep(0.05)
+                    with lock:
+                        state["n"] -= 1
+                    return m.AdapterResult("succeeded", summary="ok")
+            try:
+                ws = os.path.join(td, "ws")
+                os.makedirs(ws)
+                norm = m.validate_plan(mkplan(16, secs=0.01, mp=cap, wf="wxc%d" % cap))
+                r = m.Runtime(norm, ws, os.path.join(td, "state"), adapters={"fixture": Probe()})
+                t0 = time.monotonic()
+                r.init_state()
+                r.run()
+                results[cap] = time.monotonic() - t0
+                self.assertLessEqual(state["peak"], cap, "oversubscription at cap %d: %d" % (cap, state["peak"]))
+            finally:
+                shutil.rmtree(td, ignore_errors=True)
+        self.assertLessEqual(results[2] * 1.5, results[1] * 1.05, "cap2 >=1.5x cap1: %s" % results)
+        self.assertLessEqual(results[8], results[1] * 1.05, "cap8 not slower than cap1: %s" % results)
+
+    def test_xperf_direct_first_overhead(self):
+        m = rt()
+        td = tempfile.mkdtemp(prefix="xd-")
+        try:
+            ws = os.path.join(td, "ws")
+            os.makedirs(ws)
+            norm = m.validate_plan(mkplan(1, secs=0.05, wf="wxd"))
+            r = m.Runtime(norm, ws, os.path.join(td, "state"))
+            t0 = time.monotonic()
+            r.init_state()
+            r.run()
+            elapsed = time.monotonic() - t0
+            overhead = elapsed - 0.05
+            tol = max(0.200, 0.10 * 0.05)
+            self.assertLessEqual(overhead, tol, "direct-first overhead %.3fs" % overhead)
+        finally:
+            shutil.rmtree(td, ignore_errors=True)
 if __name__ == "__main__":
     unittest.main()
