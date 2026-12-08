@@ -78,3 +78,32 @@ security model enforced at dispatch, not merely in the prompt:
   none re-added).
 - Third-party security scanners (paid/networked; deterministic local
   checks preferred; coverage disclosed when a scanner is unavailable).
+
+## Addendum (P11): enforcement is real, not labels
+
+The security profile is retained in the normalized plan together with a
+pinned effective-policy identity (profile, boundary, policy digest), so
+plan_digest, checkpoint and resume are all bound to it; a policy change
+invalidates resume (digest mismatch) instead of silently continuing.
+
+Operator policy is the floor: forge-runtime accepts an operator-supplied
+profile (--security-policy) from the trusted controller CLI. Plans and
+repository content are untrusted and may only request tighter controls;
+a plan that requests a weaker profile (or looser field under the same
+profile) is refused before execution. Without an operator policy the
+plan's own profile applies (legacy semantics, documented).
+
+Restricted execution launches the actual worker inside a functionally
+probed bubblewrap boundary: read-only base filesystem, private read-only
+/home, private /tmp, no network, no inherited environment (validated
+allowlist only), only the owned workspace writable. Capability support is
+boundary-specific and requires an actual isolated child to succeed - a
+version string is never accepted as proof. systemd-run --user scopes are
+process grouping, not isolation, and are never counted as a sandbox.
+
+Behavioral evidence (not source-text assertions): inside the boundary a
+workspace write succeeds while home read/write and network access are
+denied and HOME is absent. provider-only networking is refused in
+restricted mode because bwrap can only deny all networking; it is never
+advertised as enforced. Unsupported boundaries are refused before spawn
+(no silent fallback to bare execution).

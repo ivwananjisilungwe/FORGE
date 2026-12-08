@@ -27,7 +27,10 @@ import threading
 import time
 
 SCHEMA_VERSION = 1
-HARD_MAX_PARALLEL = 2
+HARD_MAX_PARALLEL = 16     # absolute implementation ceiling
+HOST_DEFAULT_CEILING = 8   # conservative ceiling for this laptop class
+ADAPTIVE_START = 2         # conservative initial admission
+ADAPTIVE_COOLDOWN_S = 0.5   # hysteresis between scale decisions
 MAX_TASKS = 200
 MAX_PLAN_BYTES = 262144
 MAX_CONTENT_CHARS = 65536
@@ -174,13 +177,17 @@ def validate_plan(raw, raw_bytes_len=None):
     if not isinstance(limits, dict):
         raise PlanError("limits must be an object")
     _check_keys(limits, LIMIT_KEYS, "limits")
-    norm_limits = {"max_parallel": 2, "deadline_s": 3600, "spend_cap_usd": 0,
+    explicit_cap = isinstance(limits, dict) and "max_parallel" in limits
+    norm_limits = {"max_parallel": HOST_DEFAULT_CEILING, "deadline_s": 3600, "spend_cap_usd": 0,
                    "fail_fast": False, "approval_timeout_s": 300, "approval_mode": "deny",
                    "load_soft_mult": 1.0, "load_hard_mult": 2.0,
                    "mem_min_pct": 10, "disk_min_gb": 1}
     norm_limits.update(limits)
     if not _is_int(norm_limits["max_parallel"]) or not (1 <= norm_limits["max_parallel"] <= HARD_MAX_PARALLEL):
-        raise PlanError("limits.max_parallel must be int in [1, 2] (hard cap 2)")
+        raise PlanError("limits.max_parallel must be int in [1, 16] (absolute ceiling 16; host default 8)")
+    # an explicit operator cap is a hard upper bound (legacy 1/2 plans keep
+    # their semantics); absence means adaptive up to the host ceiling.
+    norm_limits["_explicit_cap"] = explicit_cap
     if not _is_num(norm_limits["deadline_s"]) or not (1 <= float(norm_limits["deadline_s"]) <= 86400):
         raise PlanError("limits.deadline_s invalid")
     if not _is_num(norm_limits["spend_cap_usd"]) or float(norm_limits["spend_cap_usd"]) < 0:
@@ -445,7 +452,7 @@ def select_strategy(plan):
         return {"strategy": "sequential", "rationale": "write-scope-conflict",
                 "facts": facts, "constraints": {}, "fallback": "concurrent->sequential: overlapping write scopes",
                 "cap": 1}
-    cap = min(HARD_MAX_PARALLEL, int(limits["max_parallel"]), width)
+    cap = min(HARD_MAX_PARALLEL, int(limits["max_parallel"]), width)  # upper bound; adaptive controller may admit fewer
     return {"strategy": "concurrent", "rationale": "independent-tasks",
             "facts": facts, "constraints": {"width": width}, "fallback": None, "cap": cap}
 
@@ -478,7 +485,10 @@ def resource_facts(workspace):
 
 def resource_decision(facts, limits):
     reasons = []
-    cap_limit = HARD_MAX_PARALLEL
+    cpu = facts.get("cpu_count") or 1
+    # measured allowance: never more than one worker per core, never above
+    # the absolute ceiling. Missing metrics fail safe to the conservative start.
+    cap_limit = max(1, min(HOST_DEFAULT_CEILING, cpu, HARD_MAX_PARALLEL))
     load = facts.get("load1")
     cpu = facts.get("cpu_count") or 1
     if load is not None:
@@ -862,8 +872,77 @@ def _verify_binding(runtime, task, snap_at_dispatch=None):
         return False, "verify evidence unavailable: " + type(e).__name__
 
 
+PROFILE_RANK = {"trusted-local": 0, "restricted": 1, "offline-readonly": 2}
+
+
+def _load_security_profile(path, where):
+    import importlib.machinery as _mach
+    _pol = os.path.join(os.path.dirname(os.path.abspath(__file__)), "forge-policy")
+    _pmod = _mach.SourceFileLoader("forge_policy_o", _pol).load_module()
+    try:
+        with open(path, encoding="utf-8") as fh:
+            prof = json.load(fh)
+    except Exception as e:
+        raise PlanError(where + ": cannot read profile: " + type(e).__name__)
+    _pmod.validate_profile(prof, where)
+    if not _pmod._profile_supported(prof["name"], _pmod._capability_probe(), prof.get("boundary")):
+        raise PlanError(where + ": profile unsupported by available OS facilities (fail closed)")
+    return prof
+
+
+def reconcile_operator_policy(plan, operator_policy):
+    """Operator policy (trusted, from the controller CLI) is the floor:
+    a plan may request tighter controls only, never looser ones. The
+    reconciled profile is what gets pinned in effective_policy and bound
+    into plan_digest (so resume refuses on any policy change)."""
+    plan = json.loads(json.dumps(plan))
+    op = operator_policy
+    if op is None:
+        return plan
+    cur = plan.get("security_profile")
+    if cur is not None:
+        if PROFILE_RANK.get(cur["name"], -1) < PROFILE_RANK.get(op["name"], -1):
+            raise PlanError("plan security profile (" + str(cur["name"]) +
+                            ") is weaker than operator policy (" + str(op["name"]) + ")")
+        if cur["name"] == op["name"] and cur.get("boundary") != op.get("boundary"):
+            raise PlanError("plan security boundary contradicts operator policy")
+        if cur["name"] == op["name"]:
+            # plan may tighten policy fields, never loosen them
+            for k, v in (op.get("policy") or {}).items():
+                pv = (cur.get("policy") or {}).get(k)
+                if k == "network":
+                    order = {"blocked": 0, "provider-only": 1, "unrestricted": 2}
+                    if order.get(pv, 99) > order.get(v, -1):
+                        raise PlanError("plan network policy is weaker than operator policy")
+                elif k in ("shell_execution", "untrusted_code_execution"):
+                    if pv is True and v is False:
+                        raise PlanError("plan " + k + " is weaker than operator policy")
+                elif k == "workspace_writable":
+                    if pv is True and v is False:
+                        raise PlanError("plan workspace_writable is weaker than operator policy")
+                elif k == "read_only":
+                    if pv is False and v is True:
+                        raise PlanError("plan read_only is weaker than operator policy")
+                elif k == "approval_mode":
+                    if pv == "tty" and v == "deny":
+                        raise PlanError("plan approval_mode is weaker than operator policy")
+        effective = cur
+    else:
+        effective = op
+        plan["security_profile"] = json.loads(json.dumps(op))
+    canon = json.dumps(effective, sort_keys=True, separators=(",", ":"))
+    plan["effective_policy"] = {"profile": effective["name"],
+                                "boundary": effective.get("boundary", "none"),
+                                "policy_digest": hashlib.sha256(canon.encode("utf-8")).hexdigest(),
+                                "source": "operator" if cur is None or effective is op else "plan<=operator"}
+    return plan
+
+
 class Runtime:
-    def __init__(self, plan, workspace, state_root, adapters=None, clock=None, rand=None):
+    def __init__(self, plan, workspace, state_root, adapters=None, clock=None, rand=None,
+                 operator_policy=None):
+        if operator_policy is not None:
+            plan = reconcile_operator_policy(plan, operator_policy)
         self.plan = plan
         self.workspace = os.path.abspath(workspace)
         self.store = Store(state_root, plan["workflow_id"])
@@ -1278,6 +1357,19 @@ class Runtime:
         st = self.store.state
         limits = self.plan["limits"]
         eff_cap = min(self.strategy["cap"], int(limits["max_parallel"]), HARD_MAX_PARALLEL)
+        # Adaptive concurrency (P11X): an explicit operator cap is a hard
+        # bound (legacy 1/2 plans unchanged). Without one, start
+        # conservatively and ramp only on sustained successful work with
+        # hysteresis, scaling down under resource pressure by ceasing
+        # admissions (never destructive cancellation).
+        explicit = bool(limits.get("_explicit_cap"))
+        adaptive_cap = eff_cap if explicit else min(ADAPTIVE_START, eff_cap)
+        last_scale = 0.0
+        last_up_completed = -1
+        scale_events = []
+        last_facts_at = -1.0
+        cached_facts = None
+        cached_rdec = None
         last_resource_event = 0.0
         while True:
             self._check_cancel_file()
@@ -1321,9 +1413,37 @@ class Runtime:
                             if ev is not None:
                                 ev.set()
                 # resource admission
-                facts = resource_facts(self.workspace)
-                rdec = resource_decision(facts, limits)
-                cap_now = min(eff_cap, rdec["cap"])
+                # resource facts are re-read at most every 0.5 s: the loop
+                # still wakes promptly on state changes, but idle coordination
+                # does not burn CPU on repeated /proc and statvfs reads.
+                now_f = time.monotonic()
+                if cached_facts is None or now_f - last_facts_at > 0.5:
+                    cached_facts = resource_facts(self.workspace)
+                    cached_rdec = resource_decision(cached_facts, limits)
+                    last_facts_at = now_f
+                facts = cached_facts
+                rdec = cached_rdec
+                now_m = time.monotonic()
+                completed = sum(1 for t in st["tasks"].values()
+                                if t["status"] in ("succeeded", "failed", "cancelled", "blocked"))
+                if not explicit:
+                    ready_n = len(self._ready_tasks())
+                    queued = ready_n > self.active
+                    pressured = rdec["paused"] or "load_soft_cap1" in rdec["reasons"]
+                    if pressured and adaptive_cap > 1 and now_m - last_scale > ADAPTIVE_COOLDOWN_S:
+                        adaptive_cap -= 1
+                        last_scale = now_m
+                        scale_events.append({"t": round(now_m, 3), "cap": adaptive_cap,
+                                             "why": "scale_down:" + ",".join(rdec["reasons"])})
+                    elif queued and (ready_n + self.active) > adaptive_cap and adaptive_cap < eff_cap and completed > last_up_completed:
+                        # grow only after observed completions (hysteresis):
+                        # never scale up on untested capacity, never on pressure
+                        adaptive_cap += 1
+                        last_up_completed = completed
+                        scale_events.append({"t": round(now_m, 3), "cap": adaptive_cap,
+                                             "why": "scale_up:completed=" + str(completed) +
+                                                     " queued=" + str(ready_n)})
+                cap_now = min(adaptive_cap, rdec["cap"])
                 if rdec["paused"] and time.monotonic() - last_resource_event > 5:
                     self.store.event({"event": "resource_pause", "workflow_id": self.plan["workflow_id"],
                                       "detail": ", ".join(rdec["reasons"]), "facts": facts})
@@ -1387,6 +1507,9 @@ class Runtime:
             final = "succeeded"
         st["status"] = final
         st["peak_active_workers"] = self.peak_active
+        st["adaptive"] = {"explicit_cap": bool(limits.get("_explicit_cap")),
+                          "requested_upper": eff_cap, "final_cap": adaptive_cap,
+                          "scale_events": scale_events[-20:]}
         st["updated_at"] = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
         self.store.save()
         self.store.event({"event": "workflow_finished", "workflow_id": self.plan["workflow_id"],
@@ -1533,6 +1656,7 @@ class AcpAdapter:
                 env[k] = os.environ[k]
         env.setdefault("PATH", "/usr/bin:/bin")
         proc = None
+        stderr_thread = None
         try:
             # F13: restricted policy -> policy-aware launch (bwrap boundary).
             # trusted-local/offline keep the plain spawn (documented).
@@ -1550,6 +1674,24 @@ class AcpAdapter:
                                     stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                                     cwd=ctx.workspace, env=rated_env, text=True, bufsize=1,
                                     start_new_session=True)
+            # Drain stderr continuously (bounded tail) so a chatty child can
+            # never deadlock on a full pipe while we read stdout.
+            _stderr_tail = []
+            _stderr_chars = [0]
+            def _drain_stderr():
+                try:
+                    while True:
+                        chunk = proc.stderr.readline()
+                        if not chunk:
+                            break
+                        _stderr_tail.append(chunk)
+                        _stderr_chars[0] += len(chunk)
+                        while _stderr_chars[0] > 65536 and _stderr_tail:
+                            _stderr_chars[0] -= len(_stderr_tail.pop(0))
+                except Exception:
+                    pass
+            stderr_thread = threading.Thread(target=_drain_stderr, daemon=True)
+            stderr_thread.start()
         except Exception as e:
             return AdapterResult("failed", "provider_unavailable", "acp spawn failed: " + type(e).__name__)
         usage = {"input_tokens": None, "output_tokens": None, "cost_usd": None}
@@ -1714,6 +1856,11 @@ class AcpAdapter:
                             proc.wait(timeout=5)
                 except Exception:
                     pass
+                if stderr_thread is not None:
+                    try:
+                        stderr_thread.join(timeout=1)
+                    except Exception:
+                        pass
                 for stream in (proc.stdin, proc.stdout, proc.stderr):
                     try:
                         if stream:
@@ -1864,6 +2011,133 @@ class _ApprovalAbort(Exception):
 
 # ---------------- CLI ----------------
 
+TERMINAL_TASK_STATUSES = {"succeeded", "failed", "blocked", "cancelled", "skipped"}
+TERMINAL_WORKFLOW_STATUSES = {"succeeded", "failed", "blocked", "cancelled"}
+
+
+def _write_json_atomic(path, obj):
+    d = os.path.dirname(path)
+    os.makedirs(d, exist_ok=True)
+    tmp = path + ".tmp-" + str(os.getpid())
+    with open(tmp, "w", encoding="utf-8") as fh:
+        json.dump(obj, fh, indent=2, sort_keys=True)
+        fh.write(chr(10))
+        fh.flush()
+        os.fsync(fh.fileno())
+    os.replace(tmp, path)
+
+
+def _detached_run(plan_path, workspace, state_root, as_json, force, security_policy=None):
+    """Admit a coordinator as an owned background process and return a handle.
+
+    The child is a real forge-runtime process in its own session with an
+    ownership record (pid + kernel start time + argv + plan digest), a
+    bounded log, cancellation via the existing cancel.request file, and a
+    deadline from the plan. This is durable admission, not a shell '&'."""
+    plan = _read_plan(plan_path)
+    wfdir = os.path.join(state_root, plan["workflow_id"])
+    os.makedirs(wfdir, exist_ok=True)
+    state_path = os.path.join(wfdir, "state.json")
+    if os.path.isfile(state_path) and not force:
+        raise PlanError("state already exists; use resume (or --force)")
+    rec_path = os.path.join(wfdir, "coordinator.json")
+    prior = None
+    try:
+        with open(rec_path, encoding="utf-8") as fh:
+            prior = json.load(fh)
+    except (OSError, ValueError):
+        prior = None
+    if prior and _coordinator_alive(prior):
+        raise PlanError("a coordinator is already running for " + plan["workflow_id"])
+    log_path = os.path.join(wfdir, "coordinator.log")
+    argv = [sys.executable, "-S", os.path.abspath(__file__), "run", "--plan", plan_path,
+            "--workspace", workspace, "--state-root", state_root]
+    if security_policy:
+        argv += ["--security-policy", security_policy]
+    env = {}
+    for k in ("PATH", "HOME", "LANG", "LC_ALL", "XDG_CONFIG_HOME", "XDG_DATA_HOME",
+              "XDG_STATE_HOME", "XDG_CACHE_HOME", "FORGE_OPENCODE_CLI",
+              "FORGE_INTELLIGENCE_STATE", "FORGE_INTELLIGENCE_CATALOG",
+              "FORGE_VERIFY_STATE", "FORGE_VERIFY_POLICY"):
+        if k in os.environ:
+            env[k] = os.environ[k]
+    env.setdefault("PATH", "/usr/bin:/bin")
+    with open(log_path, "ab") as log_fh:
+        proc = subprocess.Popen(argv, stdin=subprocess.DEVNULL, stdout=log_fh,
+                                stderr=subprocess.STDOUT, env=env,
+                                start_new_session=True, cwd=os.path.dirname(os.path.abspath(__file__)))
+    start_ticks = None
+    try:
+        with open("/proc/" + str(proc.pid) + "/stat", encoding="utf-8") as fh:
+            start_ticks = fh.read().split()[21]
+    except OSError:
+        pass
+    rec = {"pid": proc.pid, "start_ticks": start_ticks, "argv": argv,
+           "started_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+           "plan_digest": plan_digest(plan), "workspace": workspace, "log": log_path}
+    _write_json_atomic(rec_path, rec)
+    deadline = time.monotonic() + 15
+    while time.monotonic() < deadline:
+        if os.path.isfile(state_path):
+            out = {"workflow_id": plan["workflow_id"], "admitted": True,
+                   "coordinator": rec, "state": state_path, "log": log_path}
+            _emit(out, as_json, "admitted workflow " + plan["workflow_id"] +
+                  " coordinator pid " + str(proc.pid) + " (log: " + log_path + ")")
+            return 0
+        if proc.poll() is not None:
+            break
+        time.sleep(0.002)
+    print("forge-runtime: detached coordinator did not admit; see " + log_path, file=sys.stderr)
+    return 1
+
+
+def _coordinator_alive(rec):
+    """Verify ownership by pid + kernel start time (not just a live pid)."""
+    try:
+        pid = int(rec.get("pid"))
+        with open("/proc/" + str(pid) + "/stat", encoding="utf-8") as fh:
+            fields = fh.read().split()
+        if fields[2] == "Z":
+            return False
+        return str(fields[21]) == str(rec.get("start_ticks"))
+    except (OSError, ValueError, IndexError):
+        return False
+
+
+def _collect_or_wait(state_root, wid, as_json, any_done, timeout_s):
+    """Non-blocking collection (timeout 0) or bounded wait-any/barrier.
+
+    Reads durable state only; creates no state; no busy spin (exponential
+    backoff capped at 0.5 s); returns typed partial on deadline."""
+    path = os.path.join(state_root, wid, "state.json")
+    deadline = time.monotonic() + max(0.0, float(timeout_s))
+    delay = 0.05
+    while True:
+        st = None
+        try:
+            with open(path, encoding="utf-8") as fh:
+                st = json.load(fh)
+        except (OSError, ValueError):
+            st = None
+        if st is None:
+            print("forge-runtime: no such workflow state: " + wid, file=sys.stderr)
+            return 2
+        tasks = {tid: t.get("status") for tid, t in (st.get("tasks") or {}).items()}
+        done = sorted(tid for tid, status in tasks.items() if status in TERMINAL_TASK_STATUSES)
+        wf_done = st.get("status") in TERMINAL_WORKFLOW_STATUSES
+        satisfied = (bool(done) if any_done else wf_done)
+        if satisfied or time.monotonic() >= deadline:
+            out = {"workflow_id": wid, "workflow_status": st.get("status"),
+                   "tasks": tasks, "completed": done,
+                   "partial": not satisfied}
+            _emit(out, as_json, "workflow " + str(st.get("status")) +
+                  " completed=" + (",".join(done) if done else "-") +
+                  (" (partial)" if not satisfied else ""))
+            return 0 if satisfied else 3
+        time.sleep(delay)
+        delay = min(0.5, delay * 1.5)
+
+
 def _read_plan(path):
     if not path:
         raise PlanError("--plan FILE required")
@@ -1981,12 +2255,38 @@ def main(argv):
             _emit(out, as_json, "forge-runtime: schema=" + str(SCHEMA_VERSION) +
                   " acp_cli=" + str(cli) + " (" + str(ver) + ")")
             return 0
+        if cmd in ("collect", "wait"):
+            state_root = os.path.abspath(opts.get("state-root") or "")
+            wid = opts.get("workflow")
+            if not state_root or not wid or not ID_RE.match(wid):
+                print("forge-runtime " + cmd + ": --state-root and valid --workflow required", file=sys.stderr)
+                return 2
+            timeout_s = 0.0
+            if cmd == "wait":
+                try:
+                    timeout_s = float(opts.get("timeout", "30"))
+                except ValueError:
+                    print("forge-runtime wait: --timeout must be numeric", file=sys.stderr)
+                    return 2
+                timeout_s = max(0.0, min(timeout_s, 3600.0))
+            return _collect_or_wait(state_root, wid, as_json, "any" in flags, timeout_s)
         if cmd in ("run", "resume"):
+            if "detach" in flags and cmd == "run":
+                plan_path = opts.get("plan", "")
+                _read_plan(plan_path)  # validate before admission
+                workspace = os.path.abspath(opts.get("workspace") or os.getcwd())
+                state_root = os.path.abspath(opts.get("state-root") or os.path.join(workspace, ".forge", "runtime-state"))
+                return _detached_run(os.path.abspath(plan_path), workspace, state_root,
+                                     as_json, "force" in flags, opts.get("security-policy"))
             plan = _read_plan(opts.get("plan", ""))
             workspace = os.path.abspath(opts.get("workspace") or os.getcwd())
             state_root = os.path.abspath(opts.get("state-root") or os.path.join(workspace, ".forge", "runtime-state"))
+            op_policy = None
+            if opts.get("security-policy"):
+                op_policy = _load_security_profile(opts["security-policy"], "operator security policy")
             runtime = Runtime(plan, workspace, state_root,
-                              adapters={"fixture": FixtureAdapter(), "acp": AcpAdapter()})
+                              adapters={"fixture": FixtureAdapter(), "acp": AcpAdapter()},
+                              operator_policy=op_policy)
             task_by_id = {t["id"]: t for t in plan["tasks"]}
             for t in plan["tasks"]:
                 t["_limits"] = plan["limits"]

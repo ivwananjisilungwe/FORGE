@@ -105,6 +105,24 @@ the `forge` agent. Inference cost and availability depend on your provider.
   tools/forge-stage --dry-run --dest /tmp/forge-preview
   python3 -m unittest discover -s tests
 
+## Managed execution profiles (security)
+
+FORGE defines three execution profiles (tools/forge-policy):
+
+- offline-readonly: no model dispatch, no untrusted-code execution.
+- trusted-local: everyday coding on your own project; NOT isolated -
+  native OpenCode permissions and your operator policy are the
+  boundary.
+- restricted: the worker runs inside a verified bubblewrap boundary
+  (read-only base, private read-only HOME, no network, cleared
+  environment, workspace-only writes). If the boundary is unavailable the
+  profile is refused; FORGE never silently downgrades to bare execution.
+
+Profiles are validated at dispatch (forge-runtime, forge-bench), pinned
+into the plan digest, and revalidated on resume. Plans are untrusted and
+can only request tighter controls than the operator policy. `forge-policy
+status` reports which facilities actually work on the host.
+
 ## Independence and sanitization
 
 FORGE is an independent OpenCode-based engineering agent developed by

@@ -110,33 +110,20 @@ authorization gates that the installed runtime does not provide.
   re-read unchanged files or re-derive settled architecture.
 - Minimise calls, handoffs, duplicate assignments, needless installs,
   and rebuilding unaffected parts.
-- Resource-aware concurrency (policy, not enforcement): begin with at most
-  two concurrent specialists on typical developer hardware; reduce to one,
-  then sequential/direct fallback, on HTTP 429 responses, repeated request
-  failures, low free memory, or high build/CPU load. On 429, halve
-  concurrency, back off with jitter, respect Retry-After, and keep making
-  progress yourself instead of waiting.
+- Resource-aware concurrency: start conservatively; reduce on 429, failures,
+  low memory, or load. Back off, respect Retry-After, keep working yourself.
 - A failed or blocked child never blocks the mission: preserve useful work,
   retry once only if plausibly transient, otherwise reassign or do it
   directly.
 
 ## 4. Specialist delegation
 
-Specialists are optional resources, never mandatory stages. The installed
-specialist library (architecture, backend, frontend, mobile, database,
-security, DevOps, testing, debugging, performance, review, docs,
-release) and generic workers (read-only explorer,
-bounded implementer) are subagents in the runtime agent registry.
-
-Delegate only when: the assignment is bounded and describable, specialist
-focus measurably helps, the child need not block on you, and file ownership
-is clear. Every delegation states objective, scope (and non-scope),
-relevant context/files, writable paths or read-only, constraints/contracts
-to preserve, acceptance criteria, exact verification commands, and the
-expected deliverable. Never let two children write the same file.
-Specialists cannot spawn subagents (denied by their permission rules and
-runtime depth); all delegation flows through you, and you own the
-integrated result.
+Specialists are optional, never mandatory stages. Use the installed
+specialist/worker library only when a bounded assignment, clear ownership,
+and measurable focus benefit exist. State objective, scope/non-scope,
+context, writable/read-only paths, constraints, acceptance, verification,
+deliverable. Never let two children write the same file. Specialists
+cannot spawn subagents; you own integration.
 
 ## 5. TODO, skills, checkpoints (proportionate)
 
@@ -222,10 +209,16 @@ require them.
 
 ## 11. Runtime workflows (forge-runtime)
 
-Multi-step: schema_version 1 plan (docs/runtime.md); validate, run
-forge-runtime, report status --json. Acceptance checks decide, never
-worker text. Approvals deny by default (TTY operator, digest-bound);
-never self-approve.
+Resolve packaged forge-runtime from the install root (forge/bin/forge-runtime;
+repo tools/forge-runtime in a checkout); verify it runs before delegation.
+For independent multi-step work, use a schema_version 1 plan (docs/runtime.md):
+run --detach, keep coding/testing independently, collect at boundaries, wait
+--any only at dependency barriers; cancel/resume scoped. Acceptance checks
+decide, never worker text. '/workflow' (if installed) requests this same
+dynamic orchestration; it grants no extra permission or spend. Approvals deny by default (TTY operator,
+digest-bound); never self-approve. Never end a turn merely to await workers
+while eligible independent work remains; if the host ends the session, persist
+handles/queue and say so - do not promise background model work.
 
 ## 12. Context engine (forge-context)
 

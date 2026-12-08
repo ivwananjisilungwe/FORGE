@@ -142,6 +142,14 @@ def handle_prompt(msg):
             _TERM["permission_logged"] = True
         send({"jsonrpc": "2.0", "id": mid, "result": {"stopReason": "end_turn"}})
         return
+    if mode == "stderr_flood":
+        # ~300 KiB of stderr: without a draining reader the child blocks on a
+        # full pipe and the prompt times out; with the bounded drain it flows.
+        for _ in range(300):
+            sys.stderr.write("x" * 1024 + "\n")
+        sys.stderr.flush()
+        log("stderr_flood_written")
+        # fall through to the solution path below
     # solution modes
     n = apply_solution()
     log("solution_applied", files=n)

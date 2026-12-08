@@ -94,6 +94,13 @@ def build_plan(source):
             sk = os.path.join(skills, entry, "SKILL.md")
             if os.path.isfile(sk):
                 plan.append((sk, os.path.join("skills", entry, "SKILL.md")))
+    commands = os.path.join(source, "commands")
+    if os.path.isdir(commands):
+        for dirpath, _dirs, files in os.walk(commands):
+            for f in sorted(files):
+                if f.endswith(".md"):
+                    rel = os.path.relpath(os.path.join(dirpath, f), source)
+                    plan.append((os.path.join(dirpath, f), rel))
     tmpl = os.path.join(source, "opencode.json.example")
     if os.path.isfile(tmpl):
         plan.append((tmpl, "opencode.json.example"))
