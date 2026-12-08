@@ -1656,6 +1656,7 @@ class AcpAdapter:
                 env[k] = os.environ[k]
         env.setdefault("PATH", "/usr/bin:/bin")
         proc = None
+        stderr_thread = None
         try:
             # F13: restricted policy -> policy-aware launch (bwrap boundary).
             # trusted-local/offline keep the plain spawn (documented).
@@ -1673,6 +1674,24 @@ class AcpAdapter:
                                     stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                                     cwd=ctx.workspace, env=rated_env, text=True, bufsize=1,
                                     start_new_session=True)
+            # Drain stderr continuously (bounded tail) so a chatty child can
+            # never deadlock on a full pipe while we read stdout.
+            _stderr_tail = []
+            _stderr_chars = [0]
+            def _drain_stderr():
+                try:
+                    while True:
+                        chunk = proc.stderr.readline()
+                        if not chunk:
+                            break
+                        _stderr_tail.append(chunk)
+                        _stderr_chars[0] += len(chunk)
+                        while _stderr_chars[0] > 65536 and _stderr_tail:
+                            _stderr_chars[0] -= len(_stderr_tail.pop(0))
+                except Exception:
+                    pass
+            stderr_thread = threading.Thread(target=_drain_stderr, daemon=True)
+            stderr_thread.start()
         except Exception as e:
             return AdapterResult("failed", "provider_unavailable", "acp spawn failed: " + type(e).__name__)
         usage = {"input_tokens": None, "output_tokens": None, "cost_usd": None}
@@ -1837,6 +1856,11 @@ class AcpAdapter:
                             proc.wait(timeout=5)
                 except Exception:
                     pass
+                if stderr_thread is not None:
+                    try:
+                        stderr_thread.join(timeout=1)
+                    except Exception:
+                        pass
                 for stream in (proc.stdin, proc.stdout, proc.stderr):
                     try:
                         if stream:
@@ -2026,7 +2050,7 @@ def _detached_run(plan_path, workspace, state_root, as_json, force, security_pol
     if prior and _coordinator_alive(prior):
         raise PlanError("a coordinator is already running for " + plan["workflow_id"])
     log_path = os.path.join(wfdir, "coordinator.log")
-    argv = [sys.executable, os.path.abspath(__file__), "run", "--plan", plan_path,
+    argv = [sys.executable, "-S", os.path.abspath(__file__), "run", "--plan", plan_path,
             "--workspace", workspace, "--state-root", state_root]
     if security_policy:
         argv += ["--security-policy", security_policy]

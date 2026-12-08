@@ -14,8 +14,10 @@ the primary agent writes a plan JSON file, validates it, and runs it
 through its normal shell tool (native permission ask applies):
 
   forge-runtime plan explain --plan plan.json
-  forge-runtime run --plan plan.json --workspace . --state-root .forge/runtime-state
-  forge-runtime status --state-root .forge/runtime-state --workflowizes WF
+  forge-runtime run --plan plan.json --workspace . --state-root .forge/runtime-state --detach
+  forge-runtime collect --state-root .forge/runtime-state --workflow WF --json
+  forge-runtime wait --state-root .forge/runtime-state --workflow WF --any --timeout 30 --json
+  forge-runtime status --state-root .forge/runtime-state --workflow WF
   forge-runtime resume --plan plan.json --workspace . --state-root .forge/runtime-state
   forge-runtime cancel --state-root .forge/runtime-state --workflow WF
 
