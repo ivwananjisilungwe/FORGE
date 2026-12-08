@@ -769,6 +769,59 @@ class TestN24InstalledCandidate(XCase):
         self.assertFalse(os.path.exists(missing_sr))
 
 
+class TestWFWorkflowCommand(XCase):
+    def test_wf07_installed_command_lifecycle_and_collision(self):
+        dest = os.path.join(self.td, "cfg")
+        r = self.install(dest)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        cmd_path = os.path.join(dest, "commands", "workflow.md")
+        self.assertTrue(os.path.isfile(cmd_path))
+        text = open(cmd_path, encoding="utf-8").read()
+        self.assertIn("agent: forge", text)
+        self.assertIn("subagent: false", text)
+        self.assertEqual(text.count("$ARGUMENTS"), 1)
+        self.assertNotIn("```", text)
+        self.assertNotIn("${", text)
+        self.assertNotIn("curl", text.lower())
+        self.assertNotIn("/workforce", text.lower())
+        # collision: a differing pre-existing user command is refused, never overwritten
+        dest2 = os.path.join(self.td, "cfg2")
+        os.makedirs(os.path.join(dest2, "commands"))
+        existing = os.path.join(dest2, "commands", "workflow.md")
+        with open(existing, "w") as fh:
+            fh.write("my own workflow command\n")
+        r2 = self.install(dest2)
+        self.assertEqual(r2.returncode, 3, r2.stdout + r2.stderr)
+        self.assertEqual(open(existing).read(), "my own workflow command\n")
+        # project-local mode lands at .opencode/commands/workflow.md
+        proj = os.path.join(self.td, "proj")
+        os.makedirs(proj)
+        r3 = self.install(os.path.join(proj, ".opencode"), "--mode", "project")
+        self.assertEqual(r3.returncode, 0, r3.stdout + r3.stderr)
+        self.assertTrue(os.path.isfile(os.path.join(proj, ".opencode", "commands", "workflow.md")))
+
+    def test_wf01_host_discovers_workflow_command(self):
+        import shutil as _sh
+        binary = _sh.which("opencode") or os.path.expanduser("~/.opencode/bin/opencode")
+        if not os.path.isfile(binary):
+            self.skipTest("opencode host binary unavailable on this machine")
+        dest = os.path.join(self.home, ".config", "opencode")
+        r = self.install(dest)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        env = dict(self.env)
+        env["HOME"] = self.home
+        env["XDG_CONFIG_HOME"] = os.path.join(self.home, ".config")
+        d = subprocess.run([binary, "debug", "config"], capture_output=True, text=True, timeout=180, env=env)
+        if d.returncode != 0:
+            self.skipTest("host debug config unavailable: " + (d.stderr or "")[:200])
+        text = d.stdout
+        start = text.find("{")
+        cfg = json.loads(text[start:]) if start >= 0 else {}
+        commands = cfg.get("command") or {}
+        self.assertIn("workflow", commands)
+        self.assertEqual(commands["workflow"].get("agent"), "forge")
+
+
 class TestStderrFlood(XCase):
     def test_xperf_stderr_flood_no_deadlock(self):
         self.seed_health()

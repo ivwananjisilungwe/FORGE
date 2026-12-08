@@ -214,7 +214,8 @@ repo tools/forge-runtime in a checkout); verify it runs before delegation.
 For independent multi-step work, use a schema_version 1 plan (docs/runtime.md):
 run --detach, keep coding/testing independently, collect at boundaries, wait
 --any only at dependency barriers; cancel/resume scoped. Acceptance checks
-decide, never worker text. Approvals deny by default (TTY operator,
+decide, never worker text. '/workflow' (if installed) requests this same
+dynamic orchestration; it grants no extra permission or spend. Approvals deny by default (TTY operator,
 digest-bound); never self-approve. Never end a turn merely to await workers
 while eligible independent work remains; if the host ends the session, persist
 handles/queue and say so - do not promise background model work.
