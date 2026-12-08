@@ -698,14 +698,14 @@ class TestXPerf2(XCase):
                     with lock:
                         state["n"] += 1
                         state["peak"] = max(state["peak"], state["n"])
-                    time.sleep(0.05)
+                    time.sleep(0.25)
                     with lock:
                         state["n"] -= 1
                     return m.AdapterResult("succeeded", summary="ok")
             try:
                 ws = os.path.join(td, "ws")
                 os.makedirs(ws)
-                norm = m.validate_plan(mkplan(16, secs=0.01, mp=cap, wf="wxc%d" % cap))
+                norm = m.validate_plan(mkplan(12, secs=0.25, mp=cap, wf="wxc%d" % cap))
                 r = m.Runtime(norm, ws, os.path.join(td, "state"), adapters={"fixture": Probe()})
                 t0 = time.monotonic()
                 r.init_state()
