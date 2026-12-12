@@ -28,6 +28,8 @@ unstable/dev), UNSUPPORTED (shown not to work for the stated purpose).
 | forge-bench (P08) | VERIFIED (Linux, offline) | Manifest-driven fixture benchmark B01-B12, evidence-separated metrics; live comparison BLOCKED on quota; stdlib only |
 | forge facade (P09) | VERIFIED (Linux, offline) | Optional thin delegation facade: readiness/inventory/project/diagnose; read-only by default; stdlib only |
 | forge-context (P04) | VERIFIED (Linux) | Offline lexical index/packs; stdlib only; no provider calls |
+| forge-arch / Floorplan vendored runtime (CI01) | VERIFIED (Linux, Node 18+) | Pinned Floorplan 0.11.0 @94f81b4 (MIT), checksum-verified vendor tree, subprocess `--json --unattended` adapter; deterministic scan/build/refresh (zero tokens), localhost dashboard (127.0.0.1 + Host check), incremental fingerprints; Spring Boot + React/TS + Python + Flutter-structure + multi-repo fixtures in tests/test_ci01.py. Upstream Claude/Codex plugin surfaces NOT used (not OpenCode mechanisms) |
+| /forge-* commands (CI01) | DOCUMENTED mechanism, installer-verified | distribution/commands/forge-*.md follow the exact /workflow pattern (agent forge, subagent false, $ARGUMENTS untrusted); installer ships all 10 (tests/test_ci01.py). Live host-discovery probe (opencode debug config) was unavailable in the qualification environment (managed-service port busy; this host build's debug config lists sources only) — same limitation as the P11X /workflow probe on this machine; re-run test_host_discovers_forge_commands on a host where debug config resolves commands |
 
 Detection: tools/forge-doctor implements this matrix at runtime
 (binaries, versions, config/data dirs, counts, warnings). Rune-specific

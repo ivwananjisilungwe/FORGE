@@ -4,18 +4,21 @@ Method: inspected frontmatter/content of all 14 private skills; scanned
 for secrets and machine-specific paths (zero hits in the 12 included);
 checked for vendor coupling (MCP servers, vendor CLIs, brand workflows).
 
-## Included in distribution/skills/ (12, MIT, original FORGE)
+## Included in distribution/skills/ (13, MIT, original FORGE)
 
 api-contracts, code-review, debugging, deployment-safety, documentation,
 git-workflow, repository-discovery, security-review,
 session-progress-tracking, software-architecture, task-planning,
-testing-and-verification.
+testing-and-verification, codebase-intelligence (CI01, 2026-12-12).
 
 Basis: uniform original FORGE skill format, generic content, no vendor
 dependencies, no private references. Verified behaviour: forge-skills
-discovers all 12 from distribution/skills; select records
+discovers all 13 from distribution/skills; select records
 skills_selected and used records skills_used in checkpoint state
-(tests/test_p01.py encodes this end-to-end).
+(tests/test_p01.py encodes this end-to-end). codebase-intelligence
+refers only to FORGE's own forge-arch tool (which wraps the separately
+vendored, MIT-licensed Floorplan runtime; see
+docs/third-party-notices.md) and to no vendor CLI/account.
 
 ## Excluded (2)
 

@@ -3,6 +3,35 @@
 All notable changes to FORGE. Format: Keep a Changelog; Versioning: SemVer.
 
 
+## [0.10.0-beta.1] - 2026-12-12 (proposed; pending qualification)
+
+Dynamic codebase intelligence (feature/forge-dynamic-codebase-intelligence-01).
+Minor bump: additive subsystem, no breaking changes; 0.9.0-beta.1 remains
+the prior candidate. Not a published release.
+
+### Added
+- tools/forge-arch: deterministic, local-first codebase intelligence over a
+  pinned vendored Floorplan runtime (v0.11.0 @94f81b4, MIT;
+  tools/floorplan-vendor/ with FORGE-PROVENANCE.json checksum pin). Subcommands:
+  map/refresh/build (incremental fingerprints), query (bounded context packs
+  with source refs), impact (verified vs inferred change impact), trace
+  (feature tracing with explicit missing links), health (redacted findings),
+  diff/snapshot/cache, doctor, bench, dashboard (127.0.0.1 only), watch
+  (Live mode only), mode/config. The tool spends zero model tokens; AI
+  description enrichment is opt-in and in-session only.
+- Operating modes disabled/manual/smart/live in `.forge-arch.json`;
+  internal schema `forge/architecture@1` in XDG state (snapshots retained
+  per config). FORGE remains fully functional if Node/Floorplan is absent.
+- `/forge-map`, `/forge-refresh`, `/forge-health`, `/forge-impact`,
+  `/forge-trace`, `/forge-architecture`, `/forge-intelligence`,
+  `/forge-diff`, `/forge-cache`, `/forge-doctor` commands and the
+  `codebase-intelligence` skill; primary prompt gains one pointer line
+  (within its size budget).
+- docs/codebase-intelligence.md + docs/adr-codebase-intelligence.md;
+  third-party notices for Floorplan/ELK/fonts; compatibility-matrix rows;
+  COMPONENTS.json now declares the vendored component (registry
+  dependencies remain zero). tests/test_ci01.py qualification suite.
+
 ## [0.9.0-beta.1] - 2026-12-07 (proposed; pending qualification)
 
 Security and production hardening (P10). No public release yet: this

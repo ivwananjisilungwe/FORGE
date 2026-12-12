@@ -5,7 +5,7 @@ built on OpenCode.
 
 Publisher: Ivwananji Technologies
 Repository: github.com/ivwananjisilungwe/FORGE
-Status: 0.9.0-beta.1 security-hardening preview (development branch;
+Status: 0.10.0-beta.1 codebase-intelligence preview (development branch;
 not yet release-qualified). Published releases: v0.1.0-alpha.1,
 v0.2.0-alpha.1. See CHANGELOG.md.
 
@@ -18,7 +18,9 @@ v0.2.0-alpha.1. See CHANGELOG.md.
   implemented in the primary agent prompt.
 - Least-privilege permission profiles (never wildcard allow), honest
   advisory vs enforced labelling, provider-independent configuration.
-- Lightweight stdlib-only tools; no daemon, no database, no dashboard.
+- Lightweight tools (Python stdlib + pinned vendored Floorplan runtime);
+  no daemon, no database. The architecture dashboard is opt-in and
+  localhost-only (`forge-arch dashboard`).
 
 The runtime (typed workflows), context, intelligence (routing, quota
 circuit breaker, budgets), verify (plans, evidence, gates), interaction
@@ -44,7 +46,9 @@ evidence exists.
   with live-adapter transport contract), forge-state/forge-authz/
   forge-skills (checkpoints, advisory authz, skill router),
   forge-policy (security profiles, fail-closed dispatch enforcement),
-  forge-secretscan (deterministic local secret scan).
+  forge-secretscan (deterministic local secret scan), forge-arch
+  (dynamic codebase intelligence over the vendored Floorplan runtime
+  in tools/floorplan-vendor/, pinned MIT).
 - tests/ - automated tests (python3 -m unittest discover -s tests) and
   benchmark fixtures B01-B12 with deterministic checks and a fake ACP peer
   for transport-contract tests.
@@ -81,6 +85,23 @@ Bounded repository context (offline indexing, budgeted packs, task memory):
   forge-bench run --tasks B01 --adapter solution --root .
 
 See docs/context.md. Context text is untrusted data, never authorization.
+
+Dynamic codebase intelligence (deterministic architecture map, zero
+model tokens in the tool; see docs/codebase-intelligence.md):
+
+  forge-arch map --root .                # full deterministic map
+  forge-arch refresh --root .            # incremental (fingerprints)
+  forge-arch query "payment flow" --root .
+  forge-arch impact --root .             # worktree vs HEAD consequences
+  forge-arch trace "checkout" --root .   # feature trace with gaps listed
+  forge-arch health --root .             # redacted security health
+  forge-arch dashboard --root .          # local map UI (127.0.0.1 only)
+  forge-arch status|doctor|bench --root .
+
+In chat: /forge-map, /forge-refresh, /forge-impact, /forge-trace,
+/forge-health, /forge-architecture, /forge-intelligence, /forge-diff,
+/forge-cache, /forge-doctor. Modes (disabled/manual/smart/live) live in
+.forge-arch.json; Live watch is explicit-only (`forge-arch watch`).
 
 Development status: the published releases (0.1.0-alpha.1,
 0.2.0-alpha.1) contain only the portable core. **v0.2.0-alpha.1 carries a
