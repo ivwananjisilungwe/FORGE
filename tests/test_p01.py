@@ -118,6 +118,11 @@ class TestDistribution(unittest.TestCase):
         roots = [DIST, TOOLS]
         for root in roots:
             for dirpath, _d, files in os.walk(root):
+                # CI01: vendored Floorplan runtime is byte-exact pinned
+                # upstream source (checksum-verified in tests/test_ci01.py);
+                # its own secret-detector regex literals necessarily contain
+                # token-shaped substrings. Exempt only that subtree here.
+                _d[:] = [d for d in _d if d != "floorplan-vendor"]
                 if ".git" in dirpath or "__pycache__" in dirpath:
                     continue
                 for f in files:
@@ -226,7 +231,8 @@ class TestSkills(unittest.TestCase):
             r = run([skills, "discover"], env)
             self.assertEqual(r.returncode, 0, r.stderr)
             ids = [row["id"] for row in json.loads(r.stdout)]
-            self.assertEqual(len(ids), 12)
+            # 13 incl. codebase-intelligence (CI01)
+            self.assertEqual(len(ids), 13)
             r = run([skills, "select", "--intent", "debug a failing test and fix root cause"], env)
             self.assertEqual(r.returncode, 0, r.stderr)
             self.assertIn("debugging", r.stdout)

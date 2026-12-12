@@ -547,9 +547,14 @@ class TestH21SupplyChain(FacadeCase):
         ha = hashlib.sha256(open(os.path.join(a, PKG + ".tar.gz"), "rb").read()).hexdigest()
         hb = hashlib.sha256(open(os.path.join(b, PKG + ".tar.gz"), "rb").read()).hexdigest()
         self.assertEqual(ha, hb)
-        # COMPONENTS.json present, zero third-party deps
+        # COMPONENTS.json present: zero registry deps; vendored Floorplan declared (CI01)
         comp = json.load(open(os.path.join(a, "COMPONENTS.json")))
         self.assertEqual(comp["source"]["third_party_runtime_dependency_count"], 0)
+        vendored = comp["source"]["vendored_components"]
+        self.assertEqual(len(vendored), 1)
+        self.assertEqual(vendored[0]["name"], "floorplan")
+        self.assertEqual(vendored[0]["license"], "MIT")
+        self.assertGreater(vendored[0]["vendored_files"], 40)
         self.assertEqual(comp["archives"]["tar.gz"]["sha256"], ha)
 
 

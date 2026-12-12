@@ -51,11 +51,14 @@ class TestInstaller(unittest.TestCase):
         self.assertTrue(os.path.isfile(os.path.join(self.dest, "skills", "debugging", "SKILL.md")))
         self.assertTrue(os.access(os.path.join(self.dest, "forge", "bin", "forge-state"), os.X_OK))
         manifest = json.load(open(os.path.join(self.dest, ".forge", "manifest.json"), encoding="utf-8"))
-        self.assertEqual(len(manifest["files"]), 66)
+        # 130 = 66 (P02 baseline) + 64 CI01: forge-arch bin + 50 vendored
+        # Floorplan files + 10 /forge-* commands + codebase-intelligence
+        # skill + 2 codebase-intelligence docs
+        self.assertEqual(len(manifest["files"]), 130)
         r = run([sys.executable, INSTALL, "status", "--dest", self.dest, "--json"])
         status = json.loads(r.stdout)
         self.assertTrue(status["installed"])
-        self.assertEqual(status["ok"], 66)
+        self.assertEqual(status["ok"], 130)
         self.assertEqual(status["modified"], [])
         r = self.install()
         self.assertEqual(r.returncode, 0, r.stderr)
@@ -101,7 +104,7 @@ class TestInstaller(unittest.TestCase):
         r = run([sys.executable, INSTALL, "uninstall", "--dest", self.dest, "--json"])
         self.assertEqual(r.returncode, 0, r.stderr)
         payload = json.loads(r.stdout)
-        self.assertEqual(len(payload["removed"]), 65)
+        self.assertEqual(len(payload["removed"]), 129)  # 130 manifest files - 1 modified kept
         self.assertEqual(len(payload["kept"]), 1)
         self.assertTrue(os.path.isfile(target))
         self.assertFalse(os.path.exists(os.path.join(self.dest, "agents", "forge.md")))
