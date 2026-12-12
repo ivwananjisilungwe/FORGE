@@ -32,7 +32,8 @@ import sys
 import tempfile
 import time
 
-BIN_TOOLS = ["forge-state", "forge-authz", "forge-skills", "forge-runtime", "forge-context", "forge-intelligence", "forge-verify", "forge-interact", "forge-bench", "forge", "forge-doctor", "forge-policy", "forge-secretscan"]
+BIN_TOOLS = ["forge-state", "forge-authz", "forge-skills", "forge-runtime", "forge-context", "forge-intelligence", "forge-verify", "forge-interact", "forge-bench", "forge", "forge-doctor", "forge-policy", "forge-secretscan", "forge-arch"]
+VENDOR_DIR = "floorplan-vendor"
 STATE_DIR = ".forge"
 
 
@@ -112,7 +113,7 @@ def build_plan(source):
         plan.append((version_file, os.path.join("forge", "VERSION")))
     # Runtime documentation + examples ship under forge/ so installed
     # agents can discover the plan schema without the repository.
-    for rel in ("docs/runtime.md", "docs/adr-runtime.md", "docs/context.md", "docs/adr-context.md", "docs/intelligence.md", "docs/adr-intelligence.md", "docs/verify.md", "docs/interact.md", "docs/adr-interact.md", "docs/benchmark.md", "docs/adr-benchmark.md", "docs/developer-experience.md", "docs/adr-developer-experience.md", "docs/adr-security.md"):
+    for rel in ("docs/runtime.md", "docs/adr-runtime.md", "docs/context.md", "docs/adr-context.md", "docs/intelligence.md", "docs/adr-intelligence.md", "docs/verify.md", "docs/interact.md", "docs/adr-interact.md", "docs/benchmark.md", "docs/adr-benchmark.md", "docs/developer-experience.md", "docs/adr-developer-experience.md", "docs/adr-security.md", "docs/codebase-intelligence.md", "docs/adr-codebase-intelligence.md"):
         doc = os.path.join(repo_root(), rel)
         if os.path.isfile(doc):
             plan.append((doc, os.path.join("forge", rel)))
@@ -125,6 +126,15 @@ def build_plan(source):
         src = os.path.join(repo_root(), "tools", tool)
         if os.path.isfile(src):
             plan.append((src, os.path.join("forge", "bin", tool)))
+    # Vendored Floorplan runtime (pinned; forge-arch resolves it as
+    # forge/floorplan-vendor next to forge/bin). Ship byte-exact.
+    vendor_root = os.path.join(repo_root(), "tools", VENDOR_DIR)
+    if os.path.isdir(vendor_root):
+        for dirpath, _dirs, files in os.walk(vendor_root):
+            for f in sorted(files):
+                src = os.path.join(dirpath, f)
+                rel = os.path.relpath(src, os.path.join(repo_root(), "tools"))
+                plan.append((src, os.path.join("forge", rel)))
     return plan
 
 

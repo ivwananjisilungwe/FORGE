@@ -36,6 +36,7 @@ PUBLIC_ALLOWLIST = [
     "tests/benchmarks",
     "docs/compatibility-matrix.md", "docs/permissions.md", "docs/install.md", "docs/skills-provenance.md",
     "docs/troubleshooting.md", "docs/third-party-notices.md",
+    "docs/codebase-intelligence.md", "docs/adr-codebase-intelligence.md", "tests/test_ci01.py",
 ]
 EXCLUDE_NAMES = {"results.json", ".DS_Store"}
 EXCLUDE_DIRS = {"__pycache__", ".git", ".forge"}
@@ -94,12 +95,25 @@ def sha256(path):
 def component_manifest(out_dir, files, tar_sha, zip_sha):
     """Lightweight machine-readable component/dependency manifest (P10).
 
-    Accurate scope: lists the shipped components and declares that FORGE
-    has zero third-party runtime dependencies (Python stdlib only). No
-    fake signatures; digests are integrity evidence, not identity.
+    Accurate scope: FORGE's own tools are Python-stdlib-only and nothing
+    is fetched from a registry at install/runtime. One vendored
+    third-party component ships as pinned source (Floorplan, MIT; see
+    tools/floorplan-vendor/FORGE-PROVENANCE.json) and is declared as a
+    vendored component, not hidden. No fake signatures; digests are
+    integrity evidence, not identity.
     """
     tools = sorted(f for f in files if f.startswith("tools/") and "/" not in f[len("tools/"):])
     docs = sorted(f for f in files if f.startswith("docs/"))
+    vendor_files = sorted(f for f in files if f.startswith("tools/floorplan-vendor/"))
+    vendored = []
+    if vendor_files:
+        vendored.append({
+            "name": "floorplan", "version": "0.11.0", "license": "MIT",
+            "pinned_commit": "94f81b463b7617e06d873ac71323ce71644c8399",
+            "vendored_files": len(vendor_files),
+            "provenance": "tools/floorplan-vendor/FORGE-PROVENANCE.json",
+            "runtime": "Node >=18 (upstream scripts, zero npm dependencies)",
+        })
     return {
         "schema_version": 1,
         "component": "forge",
@@ -108,7 +122,8 @@ def component_manifest(out_dir, files, tar_sha, zip_sha):
                    "allowlist": len(files),
                    "python_dependencies": "stdlib-only",
                    "third_party_runtime_dependencies": [],
-                   "third_party_runtime_dependency_count": 0},
+                   "third_party_runtime_dependency_count": 0,
+                   "vendored_components": vendored},
         "contents": {"files": len(files),
                      "tools": tools,
                      "docs": docs,

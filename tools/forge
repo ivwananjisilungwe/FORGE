@@ -19,12 +19,12 @@ import sys
 import time
 from datetime import datetime, timezone
 
-FACADE_VERSION_FALLBACK = "0.9.0-beta.1"
+FACADE_VERSION_FALLBACK = "0.10.0-beta.1"
 SCHEMA_VERSION = 1
 HERE = os.path.dirname(os.path.abspath(__file__))
 CORE_TOOLS = ["forge-runtime", "forge-context", "forge-intelligence",
               "forge-verify", "forge-interact", "forge-bench",
-              "forge-install", "forge-doctor"]
+              "forge-install", "forge-doctor", "forge-arch"]
 ALL_TOOLS = ["forge"] + CORE_TOOLS
 MAX_DOC_BYTES = 65536
 MAX_BUNDLE_BYTES = 262144
@@ -48,6 +48,7 @@ Usage:
   forge help [COMMAND]            show this help (works without config)
   forge version                   print facade version
   forge doctor [--json]           delegate to forge-doctor
+  forge arch <args...>            delegate to forge-arch (codebase intelligence)
   forge readiness [--root DIR] [--json] [--full]
                                   offline first-run readiness (no model calls)
   forge inventory [--json]        installed tools/docs inventory
@@ -682,6 +683,7 @@ def cmd_status_like(args, subcommand):
 
 COMMAND_HELP = {
     "doctor": "forge doctor [--json] - delegate to forge-doctor (environment detection).",
+    "arch": "forge arch <forge-arch args...> - delegate to forge-arch (codebase intelligence; dashboard/watch run forge-arch directly).",
     "readiness": "forge readiness [--root DIR] [--json] [--full] - offline first-run readiness; --full adds the doctor host probe.",
     "inventory": "forge inventory [--json] - installed tools/docs inventory.",
     "project": "forge project [--root DIR] [--json] - advisory project inspection; executes nothing.",
@@ -722,6 +724,13 @@ def main(argv):
             if r2:
                 raise FacadeError("doctor takes no positional arguments")
             return delegate("forge-doctor", ["--json"] if "json" in flags else [], timeout=300)
+        if cmd == "arch":
+            if not rest:
+                raise FacadeError("arch requires a forge-arch subcommand (try: forge arch status)")
+            if rest[0] in ("dashboard", "watch"):
+                print("forge: run forge-arch " + rest[0] + " directly (interactive/long-running).")
+                return 2
+            return delegate("forge-arch", rest, timeout=1800)
         if cmd == "readiness":
             return cmd_readiness(rest)
         if cmd == "inventory":

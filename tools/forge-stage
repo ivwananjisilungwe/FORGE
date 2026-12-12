@@ -16,7 +16,8 @@ import shutil
 import subprocess
 import sys
 
-BIN_TOOLS = ["forge-state", "forge-authz", "forge-skills", "forge-runtime", "forge-context", "forge-intelligence", "forge-verify", "forge-interact", "forge-bench", "forge", "forge-doctor"]
+BIN_TOOLS = ["forge-state", "forge-authz", "forge-skills", "forge-runtime", "forge-context", "forge-intelligence", "forge-verify", "forge-interact", "forge-bench", "forge", "forge-doctor", "forge-arch"]
+VENDOR_DIR = "floorplan-vendor"
 
 
 def sha256(path):
@@ -55,13 +56,20 @@ def build_plan(source):
         src = os.path.join(root, "tools", tool)
         if os.path.isfile(src):
             plan.append((src, os.path.join("forge", "bin", tool)))
+    vendor_root = os.path.join(root, "tools", VENDOR_DIR)
+    if os.path.isdir(vendor_root):
+        for dirpath, _dirs, files in os.walk(vendor_root):
+            for f in sorted(files):
+                src = os.path.join(dirpath, f)
+                rel = os.path.relpath(src, os.path.join(root, "tools"))
+                plan.append((src, os.path.join("forge", rel)))
     readme = os.path.join(source, "README.md")
     if os.path.isfile(readme):
         plan.append((readme, os.path.join("forge", "README.md")))
     version_file = os.path.join(repo_root(), "VERSION")
     if os.path.isfile(version_file):
         plan.append((version_file, os.path.join("forge", "VERSION")))
-    for rel in ("docs/runtime.md", "docs/adr-runtime.md", "docs/context.md", "docs/adr-context.md", "docs/intelligence.md", "docs/adr-intelligence.md", "docs/verify.md", "docs/interact.md", "docs/adr-interact.md", "docs/benchmark.md", "docs/adr-benchmark.md", "docs/developer-experience.md", "docs/adr-developer-experience.md"):
+    for rel in ("docs/runtime.md", "docs/adr-runtime.md", "docs/context.md", "docs/adr-context.md", "docs/intelligence.md", "docs/adr-intelligence.md", "docs/verify.md", "docs/interact.md", "docs/adr-interact.md", "docs/benchmark.md", "docs/adr-benchmark.md", "docs/developer-experience.md", "docs/adr-developer-experience.md", "docs/codebase-intelligence.md", "docs/adr-codebase-intelligence.md"):
         doc = os.path.join(root, rel)
         if os.path.isfile(doc):
             plan.append((doc, os.path.join("forge", rel)))
