@@ -1,0 +1,2084 @@
+#!/usr/bin/env python3
+"""forge-arch - dynamic codebase intelligence for FORGE (Floorplan adapter).
+
+Deterministic, offline, local-first. The mechanical extraction (files,
+imports, symbols, endpoints, request->endpoint matching, health checks,
+incremental fingerprints) is performed by the vendored Floorplan runtime
+(tools/floorplan-vendor, pinned MIT, see FORGE-PROVENANCE.json) invoked
+as a subprocess with --json --unattended. This tool never calls a model:
+architecture generation, query, impact, trace, diff and cache operations
+are pure local computation over scan/graph artifacts. Optional AI
+enrichment (descriptions) happens only when the already-running FORGE
+session fills describe.mjs worksheets and then runs `forge-arch build`;
+this tool launches no model session and spends no tokens.
+
+Operating modes (config <root>/.forge-arch.json, key "mode"):
+  disabled - no scanning, no watchers; read-only views of existing maps.
+  manual   - explicit subcommands only.
+  smart    - default; checkpoint refreshes driven by the
+             codebase-intelligence skill / /forge-* commands.
+  live     - explicit `forge-arch watch` foreground watcher only.
+
+Artifacts: <root>/floorplan/ (upstream: graph.json, index.html,
+architecture.json, descriptions/, .cache/scan.json). FORGE state
+(internal schema forge/architecture@1, snapshots, watch manifest, lock)
+lives in $XDG_STATE_HOME/forge-arch/<project-id>/ (forge-context pattern).
+
+Exit codes: 0 ok, 1 no results (query/trace), 2 usage, 3 policy refusal /
+corrupt or missing state, 4 lock busy, 5 upstream (Floorplan) failure.
+"""
+import fcntl
+import hashlib
+import json
+import os
+import re
+import resource
+import shutil
+import subprocess
+import sys
+import time
+
+SCHEMA = "forge/architecture@1"
+GENERATOR = "forge-arch-deterministic@1"
+FLOORPLAN_VERSION = "0.11.0"
+FLOORPLAN_COMMIT = "94f81b463b7617e06d873ac71323ce71644c8399"
+MODES = ("disabled", "manual", "smart", "live")
+DEFAULTS = {
+    "mode": "smart",
+    "include": ["code", "config"],
+    "queryBudgetBytes": 32768,
+    "queryHardBytes": 262144,
+    "traceBudgetBytes": 32768,
+    "snapshotRetention": 10,
+    "watchPollSeconds": 5,
+    "watchDebounceSeconds": 2,
+    "upstreamTimeoutSeconds": 900,
+    "maxScanFileKB": 2048,
+    "aiEnrichment": False,
+    "linkedRoots": [],
+}
+EXCLUDE_DIRS = {".git", ".forge", "__pycache__", "node_modules", "target",
+                "build", "dist", "out", ".venv", "venv", ".tox",
+                ".mypy_cache", "vendor", ".cache", ".next", ".idea",
+                ".gradle", ".nuxt", ".svelte-kit", "floorplan"}
+SECRET_FILE_RE = re.compile(r"(^\.env($|\.)(?!.*\.(example|sample|template|dist)$)"
+                            r"|id_rsa|id_ed25519|id_ecdsa|\.pem$|\.key$|\.p12$|\.pfx$"
+                            r"|secret|credential)", re.I)
+TOKEN_RE = re.compile(r"[A-Za-z0-9]+")
+
+
+class ArchError(Exception):
+    def __init__(self, message, code=2):
+        super().__init__(message)
+        self.code = code
+
+
+# ---------------------------------------------------------------- utilities
+def sha256_bytes(data):
+    return hashlib.sha256(data).hexdigest()
+
+
+def sha256_file(path):
+    h = hashlib.sha256()
+    with open(path, "rb") as fh:
+        for chunk in iter(lambda: fh.read(65536), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def project_id(root):
+    return sha256_bytes(os.path.realpath(root).encode("utf-8"))[:16]
+
+
+def state_base():
+    if os.environ.get("FORGE_ARCH_STATE"):
+        return os.path.abspath(os.environ["FORGE_ARCH_STATE"])
+    xdg = os.environ.get("XDG_STATE_HOME")
+    if xdg:
+        return os.path.join(xdg, "forge-arch")
+    return os.path.join(os.path.expanduser("~"), ".local", "state", "forge-arch")
+
+
+def state_dir(root):
+    return os.path.join(state_base(), project_id(root))
+
+
+def read_json(path, default=None):
+    try:
+        with open(path, encoding="utf-8") as fh:
+            return json.load(fh)
+    except Exception:
+        return default
+
+
+def write_json_atomic(path, data):
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    tmp = path + ".tmp-" + str(os.getpid())
+    with open(tmp, "w", encoding="utf-8") as fh:
+        json.dump(data, fh, indent=1, sort_keys=True)
+        fh.write("\n")
+    os.replace(tmp, path)
+
+
+def emit(obj, as_json, human):
+    if as_json:
+        print(json.dumps(obj, indent=2, sort_keys=True))
+    else:
+        print(human)
+
+
+def git(root, args, timeout=60):
+    try:
+        r = subprocess.run(["git", "-C", root] + args, capture_output=True,
+                           timeout=timeout)
+    except Exception:
+        return None
+    if r.returncode != 0:
+        return None
+    return r.stdout
+
+
+def git_text(root, args):
+    out = git(root, args)
+    return out.decode("utf-8", "replace").strip() if out else None
+
+
+def repo_head_branch(root):
+    return {
+        "head": git_text(root, ["rev-parse", "HEAD"]) if os.path.exists(os.path.join(root, ".git")) else None,
+        "branch": git_text(root, ["symbolic-ref", "--short", "-q", "HEAD"]) if os.path.exists(os.path.join(root, ".git")) else None,
+    }
+
+
+def dirty_paths(root):
+    out = git(root, ["status", "--porcelain=v1", "-z"])
+    dirty = set()
+    if out:
+        for rec in out.split(b"\x00"):
+            if len(rec) > 3:
+                dirty.add(rec[3:].decode("utf-8", "surrogateescape"))
+    return dirty
+
+
+def resolve_root(value):
+    root = os.path.realpath(value or os.getcwd())
+    if not os.path.isdir(root):
+        raise ArchError("root is not a directory: " + str(value)[:200])
+    home = os.path.realpath(os.path.expanduser("~"))
+    if root in (os.path.sep, home):
+        raise ArchError("refusing to treat filesystem root or home as a project root", 2)
+    return root
+
+
+def load_config(root, overrides=None):
+    path = os.path.join(root, ".forge-arch.json")
+    if os.path.isfile(path):
+        try:
+            with open(path, encoding="utf-8") as fh:
+                raw = json.load(fh)
+        except Exception:
+            raise ArchError("config " + path + " is not valid JSON; fix or remove it", 3)
+    else:
+        raw = {}
+    if not isinstance(raw, dict):
+        raise ArchError("config " + path + " is not a JSON object", 3)
+    cfg = dict(DEFAULTS)
+    unknown = []
+    for k, v in raw.items():
+        if k in DEFAULTS:
+            cfg[k] = v
+        else:
+            unknown.append(k)
+    cfg["_unknownKeys"] = unknown
+    if cfg["mode"] not in MODES:
+        raise ArchError("config mode must be one of " + ",".join(MODES) + ": " + str(cfg["mode"])[:60], 3)
+    for k in ("queryBudgetBytes", "queryHardBytes", "traceBudgetBytes",
+              "snapshotRetention", "watchPollSeconds", "watchDebounceSeconds",
+              "upstreamTimeoutSeconds", "maxScanFileKB"):
+        try:
+            cfg[k] = int(cfg[k])
+        except Exception:
+            raise ArchError("config " + k + " must be an integer", 3)
+    if cfg["queryHardBytes"] < cfg["queryBudgetBytes"]:
+        cfg["queryHardBytes"] = cfg["queryBudgetBytes"]
+    cfg["snapshotRetention"] = max(1, min(100, cfg["snapshotRetention"]))
+    cfg["aiEnrichment"] = bool(cfg.get("aiEnrichment", False))
+    if overrides:
+        for k, v in overrides.items():
+            if v is not None:
+                cfg[k] = v
+    cfg["_path"] = path
+    cfg["_present"] = os.path.isfile(path)
+    return cfg
+
+
+def save_mode(root, cfg, mode):
+    path = os.path.join(root, ".forge-arch.json")
+    raw = read_json(path, {}) or {}
+    if not isinstance(raw, dict):
+        raw = {}
+    raw["mode"] = mode
+    write_json_atomic(path, raw)
+
+
+def node_binary():
+    return shutil.which("node")
+
+
+def vendor_dir():
+    env = os.environ.get("FORGE_ARCH_VENDOR")
+    candidates = []
+    if env:
+        candidates.append(os.path.abspath(env))
+    here = os.path.dirname(os.path.abspath(__file__))
+    candidates.append(os.path.join(here, "floorplan-vendor"))
+    candidates.append(os.path.join(here, "..", "floorplan-vendor"))
+    candidates.append(os.path.join(here, "..", "forge", "floorplan-vendor"))
+    for c in candidates:
+        if os.path.isfile(os.path.join(c, "scripts", "scan.mjs")):
+            return os.path.realpath(c)
+    return None
+
+
+def vendor_check(vdir):
+    """Verify vendored files against FORGE-PROVENANCE.json digests."""
+    prov_path = os.path.join(vdir, "FORGE-PROVENANCE.json") if vdir else None
+    prov = read_json(prov_path) if prov_path else None
+    if not prov or not isinstance(prov.get("files"), list):
+        return {"ok": False, "reason": "provenance missing or unreadable", "checked": 0}
+    checked = bad = 0
+    for f in prov["files"]:
+        p = os.path.join(vdir, f["path"])
+        if not os.path.isfile(p):
+            bad += 1
+            continue
+        checked += 1
+        if sha256_file(p) != f["sha256"]:
+            bad += 1
+    return {"ok": bad == 0 and checked == len(prov["files"]),
+            "checked": checked, "mismatchedOrMissing": bad,
+            "pinnedCommit": prov.get("upstream", {}).get("commit"),
+            "pinnedVersion": prov.get("upstream", {}).get("version")}
+
+
+class Lock:
+    def __init__(self, root):
+        self.path = os.path.join(state_dir(root), "refresh.lock")
+        self.fh = None
+
+    def acquire(self):
+        os.makedirs(os.path.dirname(self.path), exist_ok=True)
+        self.fh = open(self.path, "a+")
+        try:
+            fcntl.flock(self.fh, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError:
+            self.fh.close()
+            self.fh = None
+            raise ArchError("another forge-arch refresh is running (lock busy)", 4)
+        return self
+
+    def release(self):
+        if self.fh:
+            try:
+                fcntl.flock(self.fh, fcntl.LOCK_UN)
+                self.fh.close()
+            except OSError:
+                pass
+            self.fh = None
+
+
+def run_upstream(script, root, extra, cfg, timeout=None):
+    """Run a vendored Floorplan script; returns parsed --json object."""
+    node = node_binary()
+    vdir = vendor_dir()
+    if not node:
+        raise ArchError("node (>=18) not found on PATH; forge-arch cannot run Floorplan scripts", 5)
+    if not vdir:
+        raise ArchError("vendored Floorplan runtime not found (vendor dir missing)", 5)
+    script_path = os.path.join(vdir, "scripts", script)
+    if not os.path.isfile(script_path):
+        raise ArchError("vendored script missing: " + script, 5)
+    env = dict(os.environ)
+    env["FLOORPLAN_UNATTENDED"] = "1"
+    env["FLOORPLAN_AGENT"] = "none"
+    argv = [node, script_path, root] + list(extra) + ["--json", "--unattended"]
+    to = timeout or cfg["upstreamTimeoutSeconds"]
+    try:
+        r = subprocess.run(argv, capture_output=True, text=True, timeout=to, env=env)
+    except subprocess.TimeoutExpired:
+        raise ArchError("Floorplan " + script + " timed out after " + str(to) + "s", 5)
+    except OSError as e:
+        raise ArchError("Floorplan " + script + " failed to start: " + type(e).__name__, 5)
+    out = (r.stdout or "").strip()
+    data = None
+    if out:
+        start = out.find("{")
+        if start >= 0:
+            try:
+                data = json.loads(out[start:])
+            except Exception:
+                data = None
+    if data is None:
+        tail = (r.stderr or "")[-500:]
+        raise ArchError("Floorplan " + script + " produced no JSON (exit " + str(r.returncode) + "): " + tail.replace("\n", " ")[:400], 5)
+    return data, r.returncode
+
+
+# ------------------------------------------------------------- discovery
+MARKER_FRAMEWORKS = [
+    ("pom.xml", "maven", "Spring Boot (check contents)", "service"),
+    ("build.gradle", "gradle", "Gradle build", "service"),
+    ("build.gradle.kts", "gradle", "Gradle build", "service"),
+    ("package.json", "npm", "Node/JavaScript", "service"),
+    ("pubspec.yaml", "pub", "Flutter", "ui"),
+    ("requirements.txt", "pip", "Python", "service"),
+    ("pyproject.toml", "python", "Python", "service"),
+    ("go.mod", "go modules", "Go", "service"),
+    ("Cargo.toml", "cargo", "Rust", "service"),
+    ("composer.json", "composer", "PHP", "service"),
+    ("Gemfile", "bundler", "Ruby", "service"),
+    ("serverless.yml", "serverless", "Serverless Framework", "service"),
+    ("Dockerfile", "docker", "Docker", "infra"),
+]
+
+
+def _read_small(path, limit=65536):
+    try:
+        with open(path, "rb") as fh:
+            return fh.read(limit).decode("utf-8", "replace")
+    except OSError:
+        return ""
+
+
+def framework_hint(root, repo_rel, file_paths):
+    """Deterministic framework hints from marker contents (bounded reads).
+
+    Markers may sit at the repo root or one/two levels down (common
+    monorepo-ish single-repo layouts like backend/pom.xml)."""
+    hints = []
+    paths = set(file_paths)
+    prefix = "" if repo_rel == "." else repo_rel.strip("/") + "/"
+    def find(name):
+        hits = [p for p in paths if os.path.basename(p) == name
+                and p.startswith(prefix) and p[len(prefix):].count("/") <= 2]
+        return sorted(hits)[0] if hits else None
+    def has(name):
+        return find(name) is not None
+    def content(name):
+        hit = find(name)
+        return _read_small(os.path.join(root, hit)) if hit else ""
+    if has("pom.xml") or has("build.gradle") or has("build.gradle.kts"):
+        blob = content("pom.xml") + content("build.gradle") + content("build.gradle.kts")
+        if "spring-boot" in blob or "springframework" in blob:
+            hints.append("Spring Boot")
+        elif "spring" in blob:
+            hints.append("Spring")
+    if has("package.json"):
+        blob = content("package.json")
+        try:
+            deps = json.loads(blob)
+            keys = " ".join(sorted(list((deps.get("dependencies") or {}).keys()) +
+                                   list((deps.get("devDependencies") or {}).keys())))
+        except Exception:
+            keys = blob
+        for name, label in (("next", "Next.js"), ("react", "React"),
+                            ("vue", "Vue"), ("@angular/core", "Angular"),
+                            ("express", "Express"), ("fastify", "Fastify"),
+                            ("nestjs", "NestJS"), ("expo", "Expo")):
+            if name in keys:
+                hints.append(label)
+    if has("pubspec.yaml"):
+        blob = content("pubspec.yaml")
+        hints.append("Flutter" if "flutter" in blob else "Dart")
+    for name, label in (("requirements.txt", "pip requirements"),
+                        ("pyproject.toml", "pyproject")):
+        if has(name):
+            blob = content(name).lower()
+            for key, lab in (("fastapi", "FastAPI"), ("django", "Django"),
+                             ("flask", "Flask")):
+                if key in blob:
+                    hints.append(lab)
+    return hints
+
+
+def discover(root, scan):
+    files = scan.get("files", []) if isinstance(scan, dict) else []
+    by_repo = {}
+    for f in files:
+        by_repo.setdefault(f.get("repo", "."), []).append(f.get("path", ""))
+    repos = []
+    for r in scan.get("repos", []) if isinstance(scan, dict) else []:
+        rel = r.get("path", ".")
+        hints = framework_hint(root, rel, by_repo.get(rel, []))
+        repos.append({
+            "path": rel, "name": r.get("name"), "branch": r.get("branch"),
+            "head": r.get("head"), "files": r.get("files"), "listed": r.get("listed"),
+            "frameworkHints": hints,
+        })
+    externals = scan.get("externals", []) if isinstance(scan, dict) else []
+    db_names = ("postgres", "mysql", "mariadb", "sqlite", "mongo", "redis",
+                "supabase", "firebase", "sqlalchemy", "hibernate", "prisma")
+    # scan.json stores no counts block; derive languages from file entries.
+    languages = {}
+    for f in files:
+        lang = f.get("lang") or "unknown"
+        e = languages.setdefault(lang, {"files": 0, "loc": 0})
+        e["files"] += 1
+        e["loc"] += int(f.get("loc") or 0)
+    discovery = {
+        "languages": languages,
+        "repos": repos,
+        "externalPackages": [e.get("id") for e in externals][:200],
+        "databasesHint": [e.get("id") for e in externals
+                          if e.get("id") and any(d in e["id"].lower() for d in db_names)][:50],
+        "hasDocker": any(p.endswith("/Dockerfile") or p == "Dockerfile" for p in set(f.get("path", "") for f in files)),
+        "hasCI": any("/.github/workflows/" in ("/" + f.get("path", "")) for f in files),
+        "testFiles": sum(1 for f in files if _is_test_path(f.get("path", ""))),
+    }
+    return discovery
+
+
+def _is_test_path(p):
+    low = p.lower()
+    parts = low.split("/")
+    return ("tests" in parts or "test" in parts or "__tests__" in parts or
+            ".test." in low or ".spec." in low or low.endswith("_test.go") or
+            "/test/" in low)
+
+
+# ---------------------------------------------- deterministic architecture
+DB_EXT = ("postgres", "mysql", "mariadb", "sqlite", "mongo", "redis",
+          "supabase", "firebase", "sqlalchemy", "hibernate", "prisma", "psycopg")
+QUEUE_EXT = ("kafka", "rabbit", "sqs", "pubsub", "celery", "bullmq")
+PAY_EXT = ("stripe", "paypal", "adyen", "square")
+
+
+def _slug(text, fallback):
+    s = re.sub(r"[^A-Za-z0-9_.-]+", "-", text or "").strip("-._")
+    return s[:60] or fallback
+
+
+def _child_kind(dirname):
+    d = dirname.lower()
+    if d in ("test", "tests", "__tests__", "spec", "specs"):
+        return "test"
+    if any(k in d for k in ("model", "migration", "entit", "schema", "db", "persistence", "repo")):
+        return "data"
+    if any(k in d for k in ("util", "lib", "shared", "common", "core")):
+        return "library"
+    if any(k in d for k in ("component", "page", "screen", "view", "ui", "widget")):
+        return "feature"
+    if any(k in d for k in ("worker", "job", "queue", "consumer")):
+        return "worker"
+    return "feature"
+
+
+def generate_architecture(root, scan, cfg):
+    """Deterministic architecture.json from scan.json (never AI)."""
+    files = [f for f in scan.get("files", []) if f.get("category") in cfg["include"]]
+    by_repo = {}
+    for f in files:
+        by_repo.setdefault(f.get("repo", "."), []).append(f)
+    nodes = []
+    entrypoints = []
+    for repo in scan.get("repos", []):
+        rel = repo.get("path", ".")
+        prefix = "" if rel == "." else rel.strip("/") + "/"
+        rfiles = by_repo.get(rel, [])
+        # repo kind from marker files
+        names = {os.path.basename(f.get("path", "")) for f in rfiles}
+        kind = "library"
+        if "pubspec.yaml" in names:
+            kind = "ui"
+        elif names & {"pom.xml", "build.gradle", "build.gradle.kts", "go.mod",
+                      "Cargo.toml", "composer.json", "serverless.yml"}:
+            kind = "service"
+        elif "package.json" in names:
+            kind = "ui"
+        hints = framework_hint(root, rel, [f.get("path", "") for f in rfiles])
+        repo_name = _slug(repo.get("name") or (os.path.basename(root) if rel == "." else rel), "repo")
+        label = repo_name if not hints else repo_name + " (" + ", ".join(hints[:3]) + ")"
+        repo_id = _slug(rel.replace("/", "."), "root") if rel != "." else "root"
+        # child groups: first dir under src/ when present, else first segment.
+        # Record each child's base path once (no per-file rescans).
+        groups = {}  # child name -> [count, basepath]
+        for f in rfiles:
+            p = f.get("path", "")
+            rest = p[len(prefix):] if prefix and p.startswith(prefix) else p
+            if "/" not in rest:
+                continue
+            seg = rest.split("/")
+            child = base = None
+            if seg[0] == "src" and len(seg) > 2:
+                child, base = seg[1], prefix + "src/" + seg[1]
+            elif seg[0] != "src" and seg[0] not in ("tests", "test", "__tests__"):
+                child, base = seg[0], prefix + seg[0]
+            if child:
+                g = groups.setdefault(child, [0, base])
+                g[0] += 1
+        test_paths = [prefix + t for t in ("tests", "test", "__tests__")] + \
+                     [prefix + "**/*.test.*", prefix + "**/*.spec.*"]
+        # NOTE: Floorplan `exclude` is inherited by ALL descendants, so the
+        # repo node must NOT exclude test dirs (that would empty the Tests
+        # child). Depth wins instead: Tests child (deeper) claims its files.
+        # Root-repo pattern: "**" alone matches nothing upstream, and a bare
+        # directory pattern is impossible for ".", so use **/* + *.
+        root_paths = [prefix.rstrip("/")] if prefix else ["**/*", "*"]
+        nodes.append({
+            "id": repo_id, "label": label[:80], "kind": kind,
+            "summary": "Repository " + repo_name +
+                       ((" - " + ", ".join(hints[:3])) if hints else "") +
+                       " (deterministic FORGE grouping, verify in source).",
+            "paths": root_paths,
+        })
+        for child, (_n, base) in sorted(groups.items(), key=lambda kv: -kv[1][0])[:12]:
+            nodes.append({
+                "id": repo_id + "." + _slug(child, "part"), "parent": repo_id,
+                "label": child.replace("_", " ").replace("-", " ").strip().title()[:60] or child,
+                "kind": _child_kind(child),
+                "summary": "Deterministic grouping for " + child + "/ (FORGE-generated, unverified).",
+                "paths": [base],
+            })
+        if any(_is_test_path(f.get("path", "")) for f in rfiles):
+            nodes.append({
+                "id": repo_id + ".tests", "parent": repo_id, "label": "Tests",
+                "kind": "test",
+                "summary": "Test files (deterministic grouping).",
+                "paths": test_paths,
+            })
+        # entrypoint heuristics
+        for f in rfiles:
+            p = f.get("path", "")
+            base = os.path.basename(p)
+            if (base in ("main.py", "app.py", "main.dart", "index.ts", "index.tsx",
+                         "index.js", "main.ts", "main.js")
+                    or base.endswith("Application.java") or base == "Main.java"
+                    or base == "main.go" or base == "main.rs"):
+                entrypoints.append(p)
+    # external nodes (capped)
+    externals = scan.get("externals", []) or []
+    groups = {"database": [], "payments": [], "messaging": [], "other": []}
+    for e in externals:
+        eid = (e.get("id") or "").lower()
+        if any(k in eid for k in DB_EXT):
+            groups["database"].append(e.get("id"))
+        elif any(k in eid for k in PAY_EXT):
+            groups["payments"].append(e.get("id"))
+        elif any(k in eid for k in QUEUE_EXT):
+            groups["messaging"].append(e.get("id"))
+        else:
+            groups["other"].append(e.get("id"))
+    labels = {"database": "Database (external)", "payments": "Payments (external)",
+              "messaging": "Messaging (external)"}
+    for gname, ids in groups.items():
+        ids = [i for i in ids if i][:40]
+        if not ids:
+            continue
+        nodes.append({
+            "id": "ext-" + gname, "label": labels.get(gname, "External packages"),
+            "kind": "external",
+            "summary": "External dependencies detected by scan (deterministic).",
+            "packages": ids,
+        })
+    langs = sorted({f.get("lang") for f in scan.get("files", []) if f.get("lang")})
+    # Vendored FORGE runtime (if present in the scanned tree) gets its own
+    # node. NOTE: upstream `ignore` globs overmatched in qualification
+    # ("tools/floorplan-vendor/**" also excluded all of tools/), so the
+    # vendor tree is grouped explicitly instead of ignored.
+    vendor_bases = set()
+    for f in files:
+        p = f.get("path", "")
+        marker = "floorplan-vendor"
+        if marker in p.split("/"):
+            idx = p.split("/").index(marker)
+            vendor_bases.add("/".join(p.split("/")[:idx + 1]))
+    repo_ids = []
+    for repo in scan.get("repos", []):
+        rel = repo.get("path", ".")
+        rid = _slug(rel.replace("/", "."), "root") if rel != "." else "root"
+        repo_ids.append((rel, rid))
+    for base in sorted(vendor_bases)[:4]:
+        # parent = longest-prefix repo so depth ties are won by the longer
+        # literal path ("tools/floorplan-vendor" beats "tools").
+        parent = "root"
+        best = -1
+        for rel, rid in repo_ids:
+            pfx = "" if rel == "." else rel.strip("/") + "/"
+            if base.startswith(pfx) and len(pfx) > best:
+                best = len(pfx)
+                parent = rid
+        nodes.append({
+            "id": "vendored-" + _slug(base.replace("/", "."), "vendor"),
+            "parent": parent,
+            "label": "Vendored Floorplan runtime", "kind": "library",
+            "summary": "Pinned upstream Floorplan runtime vendored by FORGE "
+                       "(tools/floorplan-vendor); not project-authored code.",
+            "paths": [base],
+        })
+    arch = {
+        "$schema": "floorplan/architecture@1",
+        "x-forge-deterministic": True,
+        "audience": "developers",
+        "project": {
+            "name": os.path.basename(root),
+            "summary": "Deterministic FORGE architecture map" +
+                       ((" covering " + ", ".join(langs[:6]) + ".") if langs else ".") +
+                       " Generated locally from scan fingerprints; verify details in source files.",
+            "entrypoints": sorted(set(entrypoints))[:8],
+        },
+        "include": cfg["include"],
+        "nodes": nodes,
+        "edges": [],
+        "flows": [],
+        "tour": ([{"node": nodes[0]["id"], "title": "Start here",
+                   "note": "Deterministic first node; open source files to verify."}] if nodes else []),
+    }
+    return arch
+
+
+def arch_owned_by_forge(root):
+    """True if floorplan/architecture.json is absent or unchanged since we generated it."""
+    arch_path = os.path.join(root, "floorplan", "architecture.json")
+    if not os.path.isfile(arch_path):
+        return True
+    sidecar = read_json(os.path.join(state_dir(root), "architecture-origin.json"), {}) or {}
+    try:
+        digest = sha256_file(arch_path)
+    except OSError:
+        return False
+    return bool(sidecar.get("sha256") == digest)
+
+
+def ensure_architecture(root, scan, cfg, force=False):
+    arch_path = os.path.join(root, "floorplan", "architecture.json")
+    exists = os.path.isfile(arch_path)
+    owned = arch_owned_by_forge(root)
+    if exists and not owned and not force:
+        return {"generated": False, "reason": "architecture.json is user/AI-owned; preserved"}
+    if exists and owned and not force:
+        return {"generated": False, "reason": "deterministic architecture.json already present and unchanged"}
+    arch = generate_architecture(root, scan, cfg)
+    os.makedirs(os.path.join(root, "floorplan"), exist_ok=True)
+    write_json_atomic(arch_path, arch)
+    write_json_atomic(os.path.join(state_dir(root), "architecture-origin.json"), {
+        "generator": GENERATOR, "sha256": sha256_file(arch_path),
+        "generatedAt": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+        "floorplan": {"version": FLOORPLAN_VERSION, "commit": FLOORPLAN_COMMIT},
+    })
+    return {"generated": True, "reason": "deterministic architecture.json written", "nodes": len(arch["nodes"])}
+
+
+# ------------------------------------------------------------ internal schema
+def load_scan(root):
+    p = os.path.join(root, "floorplan", ".cache", "scan.json")
+    return read_json(p)
+
+
+def load_graph(root):
+    return read_json(os.path.join(root, "floorplan", "graph.json"))
+
+
+def derive_current(root, cfg, upstream_health=None):
+    scan = load_scan(root)
+    graph = load_graph(root)
+    if not scan or not graph:
+        raise ArchError("scan/graph artifacts missing; run forge-arch map first", 3)
+    health = upstream_health or graph.get("health") or {}
+    file_node = {f.get("p"): f.get("n") for f in graph.get("files", [])}
+    files = []
+    for f in scan.get("files", []):
+        files.append({
+            "path": f.get("path"), "node": file_node.get(f.get("path")),
+            "repo": f.get("repo", "."), "category": f.get("category"),
+            "lang": f.get("lang"), "loc": f.get("loc"),
+            "hash": f.get("h"), "sig": f.get("sig"),
+            "symbols": [{"name": s.get("name"), "kind": s.get("kind"), "line": s.get("line")}
+                        for s in (f.get("symbols") or [])],
+        })
+    links = []
+    for l in graph.get("links", []):
+        links.append({"from": l.get("a"), "to": l.get("b"), "kind": l.get("k"),
+                      "weight": l.get("w", 1), "verification": "verified"})
+    head_branch = repo_head_branch(root)
+    nodes = []
+    for n in graph.get("nodes", []):
+        stats = n.get("stats", {}) or {}
+        nodes.append({"id": n.get("id"), "label": n.get("label"), "kind": n.get("kind"),
+                      "parent": n.get("parent"), "summary": n.get("summary", ""),
+                      "files": stats.get("files", 0), "loc": stats.get("loc", 0),
+                      "paths": n.get("paths", [])})
+    current = {
+        "schema": SCHEMA,
+        "generatedAt": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+        "root": root, "projectId": project_id(root), "mode": cfg["mode"],
+        "floorplan": {"version": FLOORPLAN_VERSION, "commit": FLOORPLAN_COMMIT,
+                      "graphGeneratedAt": (graph.get("meta", {}) or {}).get("generatedAt"),
+                      "scanAt": (graph.get("meta", {}) or {}).get("scanAt")},
+        "repos": [{"path": r.get("path", "."), "name": r.get("name"),
+                   "branch": r.get("branch"), "head": r.get("head")}
+                  for r in scan.get("repos", [])],
+        "headNow": head_branch["head"], "branchNow": head_branch["branch"],
+        "discovery": (disc := discover(root, scan)),
+        "counts": scan.get("counts") or {
+            "files": len(scan.get("files", [])),
+            "routes": len(scan.get("routes", [])),
+            "httpMatches": len(scan.get("http", [])),
+            "byLanguage": disc["languages"],
+        },
+        "nodes": nodes, "files": files, "routes": scan.get("routes", []),
+        "httpCalls": scan.get("http", []), "links": links,
+        "externals": scan.get("externals", []),
+        "health": {
+            "kind": health.get("kind"), "high": health.get("high", 0),
+            "medium": health.get("medium", 0), "low": health.get("low", 0),
+            "important": [{"severity": i.get("severity"), "kind": i.get("kind"),
+                            "title": i.get("title")} for i in (health.get("important") or [])],
+            "checked": health.get("checked", []),
+        },
+        "screens": len(graph.get("screens", []) or []),
+        "deterministic": True, "aiTokensUsedByTool": 0,
+    }
+    validate_current(current)
+    return current
+
+
+def validate_current(cur):
+    errs = []
+    if cur.get("schema") != SCHEMA:
+        errs.append("schema mismatch")
+    for k in ("generatedAt", "root", "nodes", "files", "routes", "links"):
+        if k not in cur:
+            errs.append("missing " + k)
+    if errs:
+        raise ArchError("internal architecture schema invalid: " + "; ".join(errs), 3)
+    return True
+
+
+def save_current(root, cur):
+    validate_current(cur)
+    write_json_atomic(os.path.join(state_dir(root), "current.json"), cur)
+    try:
+        record_manifest(root, load_config(root))
+    except Exception:
+        pass
+
+
+# ------------------------------------------------- incremental fast path
+# Upstream refresh always re-extracts the whole tree (fingerprints only
+# avoid re-*describing*). FORGE adds a cheap coordination layer: a
+# path->(mtime_ns,size) manifest recorded at each successful derivation.
+# A refresh whose manifest is unchanged returns without invoking
+# upstream at all; any difference delegates to upstream refresh.
+def compute_manifest(root, limit=40000):
+    man = {}
+    for rel in iter_candidate_files(root, limit):
+        if rel == "floorplan" or rel.startswith("floorplan/"):
+            continue
+        full = os.path.join(root, rel)
+        if os.path.islink(full):
+            continue
+        try:
+            st = os.stat(full)
+            man[rel] = [st.st_mtime_ns, st.st_size]
+        except OSError:
+            continue
+    return man
+
+
+def manifest_key(cfg):
+    return sha256_bytes(json.dumps({
+        "include": cfg["include"], "maxScanFileKB": cfg["maxScanFileKB"],
+        "vendor": FLOORPLAN_COMMIT}, sort_keys=True).encode("utf-8"))[:16]
+
+
+def arch_state_hash(root):
+    """Hash of hand-editable Floorplan inputs (architecture + descriptions)."""
+    h = hashlib.sha256()
+    targets = [os.path.join(root, "floorplan", "architecture.json")]
+    desc_dir = os.path.join(root, "floorplan", "descriptions")
+    if os.path.isdir(desc_dir):
+        for f in sorted(os.listdir(desc_dir)):
+            if f.endswith(".json"):
+                targets.append(os.path.join(desc_dir, f))
+    for p in targets:
+        h.update(os.path.basename(p).encode("utf-8"))
+        try:
+            h.update(open(p, "rb").read())
+        except OSError:
+            h.update(b"<missing>")
+    return h.hexdigest()
+
+
+def record_manifest(root, cfg):
+    try:
+        write_json_atomic(os.path.join(state_dir(root), "scan-manifest.json"), {
+            "key": manifest_key(cfg),
+            "files": compute_manifest(root),
+            "archHash": arch_state_hash(root),
+            "recordedAt": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+        })
+    except Exception:
+        pass  # manifest is an optimization; never fail a good map over it
+
+
+def manifest_unchanged(root, cfg):
+    stored = read_json(os.path.join(state_dir(root), "scan-manifest.json"))
+    if not stored or stored.get("key") != manifest_key(cfg):
+        return False
+    if not stored.get("archHash") or stored["archHash"] != arch_state_hash(root):
+        return False  # hand edits to architecture/descriptions: full refresh
+    try:
+        current = compute_manifest(root)
+    except Exception:
+        return False
+    return current == stored.get("files")
+
+
+def load_current(root):
+    p = os.path.join(state_dir(root), "current.json")
+    cur = read_json(p)
+    if not cur:
+        raise ArchError("no FORGE architecture state yet; run forge-arch map (mode may be disabled)", 3)
+    try:
+        validate_current(cur)
+    except ArchError:
+        raise ArchError("FORGE architecture state is corrupt; run forge-arch map to rebuild", 3)
+    return cur
+
+
+def is_stale(root, cur):
+    reasons = []
+    recorded = {r.get("path", "."): r.get("head") for r in cur.get("repos", [])}
+    # root-level freshness (single-repo and parent-of-repos cases)
+    now_head = repo_head_branch(root)["head"]
+    dirty = dirty_paths(root) if os.path.exists(os.path.join(root, ".git")) else set()
+    root_recorded = recorded.get(".")
+    if now_head and root_recorded and now_head != root_recorded:
+        reasons.append("HEAD moved since map (now " + now_head[:7] + ", mapped " + str(root_recorded)[:7] + ")")
+    if dirty:
+        reasons.append(str(len(dirty)) + " uncommitted path(s) since last refresh scan")
+    # sub-repos committed changes
+    for rel, hd in recorded.items():
+        if rel == ".":
+            continue
+        sub = os.path.join(root, rel)
+        sub_head = (repo_head_branch(sub)["head"] if os.path.isdir(os.path.join(sub, ".git")) else None)
+        if sub_head and hd and sub_head != hd:
+            reasons.append("repo " + rel + " HEAD moved since map")
+    return {"stale": bool(reasons), "reasons": reasons}
+
+
+def snapshot(root, cur, label):
+    sdir = os.path.join(state_dir(root), "snapshots")
+    os.makedirs(sdir, exist_ok=True)
+    stamp = time.strftime("%Y%m%dT%H%M%SZ", time.gmtime())
+    headshort = (cur.get("headNow") or "nohead")[:8]
+    sid = stamp + "-" + headshort
+    n = 2
+    while os.path.exists(os.path.join(sdir, sid + ".json")):
+        sid = stamp + "-" + headshort + "-" + str(n)
+        n += 1
+    path = os.path.join(sdir, sid + ".json")
+    write_json_atomic(path, cur)
+    index = read_json(os.path.join(sdir, "index.json"), []) or []
+    index = [i for i in index if i.get("id") != sid]
+    index.append({"id": sid, "label": label, "createdAt": cur.get("generatedAt"),
+                  "head": cur.get("headNow"), "branch": cur.get("branchNow"),
+                  "files": len(cur.get("files", [])), "routes": len(cur.get("routes", []))})
+    index.sort(key=lambda i: i["id"])
+    cfg = load_config(root)
+    keep = cfg["snapshotRetention"]
+    while len(index) > keep:
+        old = index.pop(0)
+        try:
+            os.remove(os.path.join(sdir, old["id"] + ".json"))
+        except OSError:
+            pass
+    write_json_atomic(os.path.join(sdir, "index.json"), index)
+    return sid
+
+
+def list_snapshots(root):
+    return read_json(os.path.join(state_dir(root), "snapshots", "index.json"), []) or []
+
+
+def load_snapshot(root, sid):
+    p = os.path.join(state_dir(root), "snapshots", sid + ".json")
+    data = read_json(p)
+    if not data:
+        raise ArchError("snapshot not found: " + str(sid)[:80], 3)
+    validate_current(data)
+    return data
+
+
+# ------------------------------------------------------------- map / refresh
+def gate_mode(cfg, action):
+    if cfg["mode"] == "disabled" and action in ("map", "refresh", "build", "describe", "watch", "bench"):
+        raise ArchError("codebase intelligence is disabled (mode=disabled); set mode in .forge-arch.json to enable", 3)
+
+
+def do_map(root, cfg, force=False):
+    gate_mode(cfg, "map")
+    lock = Lock(root).acquire()
+    try:
+        t0 = time.time()
+        scan_res, rc = run_upstream("scan.mjs", root, ["--max-file-kb", str(cfg["maxScanFileKB"])], cfg)
+        if not scan_res.get("ok", False):
+            raise ArchError("Floorplan scan failed: " + "; ".join(scan_res.get("errors", [])[:3])[:400], 5)
+        scan = load_scan(root)
+        if not scan:
+            raise ArchError("Floorplan scan produced no scan.json", 5)
+        gen = ensure_architecture(root, scan, cfg, force=force)
+        build_res, rc = run_upstream("build.mjs", root, [], cfg)
+        if not build_res.get("ok", False):
+            raise ArchError("Floorplan build failed: " + "; ".join(build_res.get("errors", [])[:5])[:600], 5)
+        cur = derive_current(root, cfg, upstream_health=build_res.get("health"))
+        save_current(root, cur)
+        sid = snapshot(root, cur, "map")
+        return {"ok": True, "action": "map", "durationSeconds": round(time.time() - t0, 3),
+                "architectureGeneration": gen, "errors": build_res.get("errors", []),
+                "warnings": build_res.get("warnings", [])[:10],
+                "files": build_res.get("files"), "links": build_res.get("links"),
+                "descriptions": build_res.get("descriptions"), "health": build_res.get("health"),
+                "snapshot": sid, "current": summarize(cur),
+                "scanProblems": scan_res.get("problems", [])}
+    finally:
+        lock.release()
+
+
+def do_refresh(root, cfg):
+    gate_mode(cfg, "refresh")
+    if not os.path.isfile(os.path.join(root, "floorplan", "graph.json")):
+        return do_map(root, cfg)
+    if manifest_unchanged(root, cfg):
+        # FORGE incremental fast path: nothing (incl. hand edits) changed
+        # since the last derivation; upstream re-extraction would be waste.
+        try:
+            cur = load_current(root)
+            summ = summarize(cur)
+        except ArchError:
+            cur, summ = None, {}
+        return {"ok": True, "action": "refresh", "fastPath": "no-changes",
+                "durationSeconds": 0,
+                "changes": {"files": {"new": 0, "deleted": 0, "moved": 0, "edited": 0, "digestChanged": 0},
+                            "routes": {"new": 0, "removed": 0, "repathed": 0},
+                            "descriptions": {"carried": 0, "removed": 0, "flagged": 0},
+                            "large": False, "fingerprints": True},
+                "next": [], "snapshot": None, "current": summ,
+                "note": "FORGE manifest fast path: no file or architecture changes since last "
+                        "scan; upstream Floorplan scan not invoked."}
+    lock = Lock(root).acquire()
+    try:
+        t0 = time.time()
+        res, rc = run_upstream("refresh.mjs", root, [], cfg)
+        nexts = res.get("next", []) or []
+        codes = [n.get("code") for n in nexts]
+        notes = []
+        regenerated = {"generated": False, "reason": "not needed"}
+        if "assign_new_files" in codes and arch_owned_by_forge(root):
+            scan = load_scan(root)
+            if scan:
+                regenerated = ensure_architecture(root, scan, cfg, force=True)
+                build_res, _ = run_upstream("build.mjs", root, [], cfg)
+                if not build_res.get("ok", False):
+                    raise ArchError("rebuild after deterministic reassignment failed: " +
+                                    "; ".join(build_res.get("errors", [])[:5])[:600], 5)
+                notes.append("deterministic architecture regenerated for new files; rebuild ok")
+        if "fix_build" in codes:
+            errs = (res.get("build", {}) or {}).get("errors", [])
+            raise ArchError("Floorplan refresh build failed (previous map preserved): " +
+                            "; ".join(errs[:5])[:600], 5)
+        cur = derive_current(root, cfg, upstream_health=(res.get("build", {}) or {}).get("health"))
+        save_current(root, cur)
+        sid = None
+        prev = list_snapshots(root)
+        last_head = prev[-1].get("head") if prev else None
+        if not prev or last_head != cur.get("headNow"):
+            sid = snapshot(root, cur, "refresh")
+        return {"ok": True, "action": "refresh", "durationSeconds": round(time.time() - t0, 3),
+                "changes": res.get("changes"), "next": [{"code": n.get("code"), "text": n.get("text")}
+                                                         for n in nexts],
+                "regeneratedArchitecture": regenerated, "notes": notes,
+                "snapshot": sid, "current": summarize(cur)}
+    finally:
+        lock.release()
+
+
+def do_build(root, cfg):
+    gate_mode(cfg, "build")
+    lock = Lock(root).acquire()
+    try:
+        build_res, _ = run_upstream("build.mjs", root, [], cfg)
+        if not build_res.get("ok", False):
+            raise ArchError("Floorplan build failed: " + "; ".join(build_res.get("errors", [])[:5])[:600], 5)
+        cur = derive_current(root, cfg, upstream_health=build_res.get("health"))
+        save_current(root, cur)
+        return {"ok": True, "action": "build", "errors": [], "warnings": build_res.get("warnings", [])[:10],
+                "files": build_res.get("files"), "links": build_res.get("links"),
+                "descriptions": build_res.get("descriptions"), "health": build_res.get("health"),
+                "secretsHidden": build_res.get("secretsHidden", []),
+                "current": summarize(cur)}
+    finally:
+        lock.release()
+
+
+def summarize(cur):
+    return {"generatedAt": cur.get("generatedAt"), "files": len(cur.get("files", [])),
+            "routes": len(cur.get("routes", [])), "nodes": len(cur.get("nodes", [])),
+            "links": len(cur.get("links", [])), "repos": cur.get("repos", []),
+            "languages": sorted((cur.get("discovery", {}) or {}).get("languages", {}).keys()),
+            "health": {k: cur.get("health", {}).get(k) for k in ("high", "medium", "low")}}
+
+
+# ------------------------------------------------------------------- query
+def term_tokens(text):
+    toks = set()
+    for raw in TOKEN_RE.findall(text or ""):
+        # split camelCase / snake-ish pieces, keep whole too (lowercased)
+        pieces = re.findall(r"[A-Z]+(?=[A-Z][a-z])|[A-Z]?[a-z]+|[A-Z]+|[0-9]+", raw)
+        for p in pieces:
+            if len(p) >= 2:
+                toks.add(p.lower())
+        if len(raw) >= 2:
+            toks.add(raw.lower())
+    return toks
+
+
+def adjacency(cur):
+    adj = {}
+    rev = {}
+    for l in cur.get("links", []):
+        adj.setdefault(l["from"], set()).add(l["to"])
+        rev.setdefault(l["to"], set()).add(l["from"])
+    return adj, rev
+
+
+def node_of(cur):
+    return {f.get("path"): f.get("node") for f in cur.get("files", [])}
+
+
+def file_node_id(path):
+    return "f:" + path
+
+
+def score_matches(cur, terms):
+    toks = set()
+    for t in terms:
+        toks |= term_tokens(t)
+    scored = []
+    files = cur.get("files", [])
+    routes = cur.get("routes", [])
+    nodes = cur.get("nodes", [])
+    for f in files:
+        p = f.get("path", "")
+        base = os.path.basename(p)
+        score = 0
+        lowp = p.lower()
+        symnames = [s.get("name", "") for s in f.get("symbols", [])]
+        for tok in toks:
+            if any(tok == s.lower() for s in symnames):
+                score += 10
+            if tok in lowp:
+                score += 5 if tok in base.lower() else 3
+            if tok in " ".join(symnames).lower():
+                score += 2
+        if score:
+            scored.append((score, "file", f))
+    for r in routes:
+        score = 0
+        rp = (r.get("path", "") + " " + r.get("method", "") + " " + r.get("file", "")).lower()
+        for tok in toks:
+            if tok in rp:
+                score += 6
+        if score:
+            scored.append((score, "route", r))
+    for n in nodes:
+        score = 0
+        blob = ((n.get("label", "") + " " + n.get("summary", "") + " " + n.get("id", "")).lower())
+        for tok in toks:
+            if tok in blob:
+                score += 4
+        if score:
+            scored.append((score, "node", n))
+    scored.sort(key=lambda x: -x[0])
+    return scored, toks
+
+
+def neighborhood(cur, seed_ids, depth, direction="both"):
+    adj, rev = adjacency(cur)
+    seen = set(seed_ids)
+    frontier = set(seed_ids)
+    for _ in range(max(0, depth)):
+        nxt = set()
+        for x in frontier:
+            if direction in ("both", "out"):
+                nxt |= adj.get(x, set())
+            if direction in ("both", "in"):
+                nxt |= rev.get(x, set())
+        nxt -= seen
+        if not nxt:
+            break
+        seen |= nxt
+        frontier = nxt
+    return seen
+
+
+def render_pack(lines, budget):
+    out = []
+    total = 0
+    truncated = False
+    for ln in lines:
+        if total + len(ln) + 1 > budget:
+            truncated = True
+            break
+        out.append(ln)
+        total += len(ln) + 1
+    return out, truncated
+
+
+def do_query(root, cfg, terms, budget=None, depth=2):
+    cur = load_current(root)
+    budget = budget or cfg["queryBudgetBytes"]
+    budget = min(budget, cfg["queryHardBytes"]) if budget else cfg["queryBudgetBytes"]
+    scored, toks = score_matches(cur, terms)
+    if not scored:
+        raise ArchError("no architecture matches for: " + " ".join(terms)[:200], 1)
+    top = scored[:25]
+    seed_ids = set()
+    for _s, kind, obj in top:
+        if kind == "file":
+            seed_ids.add(file_node_id(obj.get("path", "")))
+        elif kind == "route":
+            seed_ids.add(file_node_id(obj.get("file", "")))
+        else:
+            seed_ids.add("n:" + obj.get("id", ""))
+    neigh = neighborhood(cur, seed_ids, depth) if depth else set(seed_ids)
+    by_path = {f.get("path"): f for f in cur.get("files", [])}
+    by_id = {n.get("id"): n for n in cur.get("nodes", [])}
+    routes_by_file = {}
+    for r in cur.get("routes", []):
+        routes_by_file.setdefault(r.get("file"), []).append(r)
+    lines = []
+    lines.append("FORGE architecture context (deterministic; verify in source before consequential edits)")
+    lines.append("terms: " + ", ".join(sorted(toks)[:20]))
+    lines.append("matches:")
+    for score, kind, obj in top:
+        if kind == "file":
+            lines.append("- [%d] file %s (node %s, lang %s, %s loc)" % (
+                score, obj.get("path"), obj.get("node"), obj.get("lang"), obj.get("loc")))
+        elif kind == "route":
+            lines.append("- [%d] route %s %s (%s:%s)" % (
+                score, obj.get("method"), obj.get("path"), obj.get("file"), obj.get("line")))
+        else:
+            lines.append("- [%d] node %s '%s' (%s)" % (score, obj.get("id"), obj.get("label"), obj.get("kind")))
+    neigh_files = sorted(x[2:] for x in neigh if x.startswith("f:"))
+    if neigh_files:
+        lines.append("neighbours (verified import/http links, depth %d):" % depth)
+        for p in neigh_files[:60]:
+            f = by_path.get(p)
+            extra = ""
+            if p in routes_by_file:
+                extra = " routes: " + ", ".join("%s %s" % (r.get("method"), r.get("path")) for r in routes_by_file[p][:3])
+            lines.append("- %s (node %s)%s" % (p, (f or {}).get("node"), extra))
+    tests = [p for p in neigh_files if _is_test_path(p)]
+    if tests:
+        lines.append("related tests:")
+        for p in tests[:20]:
+            lines.append("- " + p)
+    risks = [i for i in (cur.get("health", {}) or {}).get("important", [])]
+    if risks:
+        lines.append("health risks (see forge-arch health):")
+        for i in risks[:10]:
+            lines.append("- [%s] %s: %s" % (i.get("severity"), i.get("kind"), i.get("title")))
+    lines.append("note: links shown are scan-verified; absence of a link is not proof of no dependency.")
+    pack, truncated = render_pack(lines, budget)
+    text = "\n".join(pack)
+    return {"ok": True, "action": "query", "terms": sorted(toks), "depth": depth,
+            "pack": text, "packBytes": len(text.encode("utf-8")),
+            "estimatedTokens": len(text) // 4, "truncated": truncated,
+            "matches": [{"score": s, "kind": k,
+                         "ref": o.get("path") or o.get("file") or o.get("id")}
+                        for s, k, o in top],
+            "stale": is_stale(root, cur)}
+
+
+# ------------------------------------------------------------------ impact
+def changed_files(root, repos, against=None, explicit=None):
+    changed = []
+    if explicit:
+        return list(explicit)
+    refs = []
+    if against:
+        ref = against[7:] if against.startswith("branch:") else against
+        refs.append(("ref", ref))
+    for repo in repos:
+        rel = repo.get("path", ".")
+        rroot = root if rel == "." else os.path.join(root, rel)
+        if not os.path.isdir(os.path.join(rroot, ".git")):
+            continue
+        if against:
+            out = git(rroot, ["diff", "--name-only", refs[0][1]])
+            base = [] if out is None else out.decode("utf-8", "replace").splitlines()
+            for p in base:
+                changed.append(p if rel == "." else rel + "/" + p)
+            # untracked (not in diff)
+            out2 = git(rroot, ["ls-files", "-o", "--exclude-standard", "-z"])
+            if out2:
+                for rec in out2.split(b"\x00"):
+                    if rec:
+                        p = rec.decode("utf-8", "surrogateescape")
+                        changed.append(p if rel == "." else rel + "/" + p)
+        else:
+            out = git(rroot, ["status", "--porcelain=v1", "-z"])
+            if out:
+                for rec in out.split(b"\x00"):
+                    if len(rec) > 3:
+                        p = rec[3:].decode("utf-8", "surrogateescape")
+                        changed.append(p if rel == "." else rel + "/" + p)
+    seen = []
+    for p in changed:
+        if p not in seen and "floorplan/" not in p:
+            seen.append(p)
+    return seen
+
+
+def do_impact(root, cfg, against=None, explicit=None):
+    cur = load_current(root)
+    changed = changed_files(root, cur.get("repos", [{"path": "."}]), against, explicit)
+    by_path = {f.get("path"): f for f in cur.get("files", [])}
+    routes_by_file = {}
+    for r in cur.get("routes", []):
+        routes_by_file.setdefault(r.get("file"), []).append(r)
+    adj, rev = adjacency(cur)
+    direct, indirect = set(), set()
+    seeds = set()
+    for p in changed:
+        if p in by_path:
+            seeds.add(file_node_id(p))
+    # reverse walk (dependents) depth 3 => direct=1, indirect=2..3
+    frontier = set(seeds)
+    lvl = 0
+    seen = set(seeds)
+    while frontier and lvl < 3:
+        nxt = set()
+        for x in frontier:
+            nxt |= rev.get(x, set())
+        nxt -= seen
+        lvl += 1
+        for x in nxt:
+            (direct if lvl == 1 else indirect).add(x)
+        seen |= nxt
+        frontier = nxt
+    # forward depth 1 (what changed files use)
+    forward = set()
+    for x in seeds:
+        forward |= adj.get(x, set())
+    forward -= seeds
+    changed_nodes = {by_path[p].get("node") for p in changed if p in by_path}
+    inferred = set()
+    for f in cur.get("files", []):
+        if f.get("node") in changed_nodes and f.get("path") not in changed \
+                and file_node_id(f.get("path", "")) not in seen:
+            inferred.add(f.get("path"))
+    def files_of(ids):
+        return sorted(x[2:] for x in ids if x.startswith("f:") and x[2:] not in changed)
+    direct_f = files_of(direct)
+    indirect_f = files_of(indirect)
+    forward_f = files_of(forward)
+    all_affected = set(direct_f) | set(indirect_f)
+    tests = sorted(p for p in all_affected | set(changed) if _is_test_path(p))[:50]
+    changed_routes = []
+    for p in changed:
+        for r in routes_by_file.get(p, []):
+            changed_routes.append({"method": r.get("method"), "path": r.get("path"),
+                                   "file": p, "line": r.get("line")})
+    unknown = [p for p in changed if p not in by_path]
+    return {"ok": True, "action": "impact", "against": against or "worktree",
+            "changedFiles": changed, "unknownToMap": unknown,
+            "directDependentsVerified": direct_f,
+            "indirectDependentsVerified": indirect_f,
+            "dependenciesOfChangedVerified": forward_f,
+            "sameNodeUnverifiedInferred": sorted(inferred)[:80],
+            "changedRoutes": changed_routes,
+            "recommendedVerificationTargets": tests,
+            "compatibilityConcerns": (
+                ["route signatures changed in: " + ", ".join("%s %s" % (r["method"], r["path"]) for r in changed_routes[:10])]
+                + (["%d changed file(s) are not on the map (new/renamed? refresh first)" % len(unknown)] if unknown else [])),
+            "caveat": "Verified = scan-extracted import/HTTP links. Inferred items are same-module "
+                      "neighbours only and are NOT proof of impact; absence of a link is not proof of safety.",
+            "stale": is_stale(root, cur)}
+
+
+# ------------------------------------------------------------------- trace
+AUTH_HINT_RE = re.compile(r"(permitAll|PreAuthorize|SecurityFilterChain|requireAuth|"
+                          r"authenticated|authorization|bearer|session|oauth|jwt)", re.I)
+
+
+def do_trace(root, cfg, terms, budget=None):
+    cur = load_current(root)
+    budget = min(budget or cfg["traceBudgetBytes"], cfg["queryHardBytes"])
+    scored, toks = score_matches(cur, terms)
+    by_path = {f.get("path"): f for f in cur.get("files", [])}
+    routes_by_file = {}
+    for r in cur.get("routes", []):
+        routes_by_file.setdefault(r.get("file"), []).append(r)
+    callers_of = {}
+    callees_of = {}
+    for c in cur.get("httpCalls", []):
+        callers_of.setdefault(c.get("to"), []).append(c)
+        callees_of.setdefault(c.get("from"), []).append(c)
+    adj, rev = adjacency(cur)
+    seed_routes = []
+    seed_files = []
+    for _s, kind, obj in scored:
+        if kind == "route" and len(seed_routes) < 5:
+            seed_routes.append(obj)
+        elif kind == "file" and len(seed_files) < 10:
+            seed_files.append(obj)
+    lines = ["Feature trace (deterministic; missing links are listed, not invented)"]
+    lines.append("terms: " + ", ".join(sorted(toks)[:20]))
+    missing = []
+    traced_files = set()
+    if not seed_routes and not seed_files:
+        raise ArchError("no architecture matches for trace: " + " ".join(terms)[:200], 1)
+    if not seed_routes:
+        missing.append("no endpoint matched the terms; showing file neighbourhood only")
+    for r in seed_routes:
+        lines.append("endpoint: %s %s (%s:%s)" % (r.get("method"), r.get("path"), r.get("file"), r.get("line")))
+        traced_files.add(r.get("file"))
+        for c in callers_of.get(r.get("file"), [])[:10]:
+            lines.append("  called by: %s (call at %s:%s, '%s')" % (
+                c.get("from"), c.get("from"), c.get("line"), c.get("call")))
+            traced_files.add(c.get("from"))
+    for f in seed_files:
+        if f.get("path") in traced_files:
+            continue
+        traced_files.add(f.get("path"))
+        lines.append("file: %s (node %s, symbols: %s)" % (
+            f.get("path"), f.get("node"),
+            ", ".join(s.get("name", "") for s in (f.get("symbols") or [])[:8])))
+        for c in callees_of.get(f.get("path"), [])[:5]:
+            lines.append("  requests: %s %s -> %s" % (
+                c.get("method"), c.get("call"), c.get("to")))
+            traced_files.add(c.get("to"))
+    # imports neighbourhood (verified)
+    seed_ids = {file_node_id(p) for p in traced_files if p}
+    neigh = neighborhood(cur, seed_ids, 1)
+    extra = sorted(x[2:] for x in neigh if x.startswith("f:") and x[2:] not in traced_files)
+    if extra:
+        lines.append("directly linked (verified):")
+        for p in extra[:20]:
+            lines.append("- " + p)
+    tests = sorted(p for p in (traced_files | set(extra)) if p and _is_test_path(p))
+    if tests:
+        lines.append("related tests:")
+        for p in tests[:15]:
+            lines.append("- " + p)
+    # auth heuristic over traced files (bounded reads, content never emitted)
+    auth_hits = []
+    for p in sorted(traced_files)[:40]:
+        if not p:
+            continue
+        text = _read_small(os.path.join(root, p), 131072)
+        if AUTH_HINT_RE.search(text):
+            route_here = routes_by_file.get(p, [])
+            auth_hits.append(p + ((" (routes %s)" % ", ".join("%s %s" % (r.get("method"), r.get("path")) for r in route_here[:2])) if route_here else ""))
+    if auth_hits:
+        lines.append("possible auth boundary (heuristic keyword match - verify in source):")
+        for p in auth_hits[:15]:
+            lines.append("- " + p)
+    else:
+        missing.append("no auth-boundary keyword found in traced files (heuristic only; check filters/middleware manually)")
+    if not tests:
+        missing.append("no test file found in traced neighbourhood")
+    if missing:
+        lines.append("missing/uncertain links:")
+        for m in missing:
+            lines.append("- " + m)
+    pack, truncated = render_pack(lines, budget)
+    text = "\n".join(pack)
+    return {"ok": True, "action": "trace", "terms": sorted(toks),
+            "endpoints": [{"method": r.get("method"), "path": r.get("path"),
+                           "file": r.get("file"), "line": r.get("line")} for r in seed_routes],
+            "files": sorted(p for p in traced_files if p),
+            "pack": text, "packBytes": len(text.encode("utf-8")),
+            "estimatedTokens": len(text) // 4, "truncated": truncated,
+            "stale": is_stale(root, cur)}
+
+
+# ------------------------------------------------------------------ health
+SUPPLEMENTAL = [
+    ("cors-wildcard-credentials",
+     re.compile(r"Access-Control-Allow-Origin[^\n]{0,40}\*|allowedOrigins\s*\(?\s*\"?\*\"?\s*\)?[^)]*allowCredentials\s*\(?\s*true", re.I),
+     "potential", "medium", "Wildcard CORS combined with credentials; restrict origins explicitly."),
+    ("debug-enabled",
+     re.compile(r"(?i)\b(debug|django_debug|flask_debug)\b\s*[:=]\s*(true|1|yes)"),
+     "potential", "medium", "Debug mode appears enabled; ensure it is off in production profiles."),
+    ("hardcoded-credential-assignment",
+     re.compile(r"(?i)\b(password|passwd|api[_-]?key|apikey|secret[_-]?key|client[_-]?secret)\b\s*[:=]\s*['\"][^'\"]{8,}['\"]"),
+     "potential", "high", "Credential-looking assignment; move to environment/secret store. Value never recorded."),
+    ("wildcard-allowed-hosts",
+     re.compile(r"ALLOWED_HOSTS\s*=\s*\[[^\]]*['\"]\*['\"]"),
+     "potential", "medium", "ALLOWED_HOSTS wildcard; enumerate hosts explicitly."),
+    ("bind-all-interfaces",
+     re.compile(r"(0\.0\.0\.0|::)(?![0-9])"),
+     "informational", "low", "Bind-all address literal; confirm intended exposure."),
+]
+
+
+def iter_candidate_files(root, limit=20000):
+    """Git-listed files when available (respects .gitignore), else bounded walk."""
+    out = git(root, ["ls-files", "-co", "--exclude-standard", "-z"])
+    paths = []
+    if out is not None:
+        for rec in out.split(b"\x00"):
+            if rec:
+                paths.append(rec.decode("utf-8", "surrogateescape"))
+        return paths[:limit]
+    for dirpath, dirs, files in os.walk(root):
+        dirs[:] = sorted(d for d in dirs if d not in EXCLUDE_DIRS)
+        for f in sorted(files):
+            paths.append(os.path.relpath(os.path.join(dirpath, f), root))
+            if len(paths) >= limit:
+                return paths
+    return paths
+
+
+def do_health(root, cfg, refresh=False):
+    if cfg["mode"] != "disabled" and refresh and not os.path.isfile(os.path.join(root, "floorplan", "graph.json")):
+        do_map(root, cfg)
+    cur = None
+    try:
+        cur = load_current(root)
+    except ArchError:
+        if cfg["mode"] == "disabled":
+            raise ArchError("no stored architecture and mode=disabled; run forge-arch map after enabling", 3)
+        raise
+    sup = []
+    if cfg["mode"] != "disabled":
+        for rel in iter_candidate_files(root)[:8000]:
+            base = os.path.basename(rel)
+            if SECRET_FILE_RE.search(base) and not base.endswith((".example", ".sample", ".template", ".dist")):
+                continue
+            if any(rel.startswith(d + "/") or ("/" + d + "/") in ("/" + rel) for d in ("node_modules", ".git", "floorplan")):
+                continue
+            full = os.path.join(root, rel)
+            if os.path.islink(full) or not os.path.isfile(full):
+                continue
+            try:
+                if os.path.getsize(full) > 262144:
+                    continue
+                with open(full, "rb") as fh:
+                    head = fh.read(8192)
+                if b"\x00" in head:
+                    continue
+                text = _read_small(full, 262144)
+            except OSError:
+                continue
+            for kind, pat, sev_class, sev, guidance in SUPPLEMENTAL:
+                m = pat.search(text)
+                if m:
+                    line_no = text.count("\n", 0, m.start()) + 1
+                    sup.append({"kind": kind, "path": rel, "line": line_no,
+                                "classification": sev_class, "severity": sev,
+                                "guidance": guidance,
+                                "evidence": "pattern matched (value withheld)"})
+                    break
+    fh = cur.get("health", {}) if cur else {}
+    return {"ok": True, "action": "health", "mode": cfg["mode"],
+            "floorplanHealth": fh,
+            "supplementalFindings": sup,
+            "supplementalCount": len(sup),
+            "stale": is_stale(root, cur) if cur else None,
+            "caveats": "Floorplan health covers endpoints-without-signin heuristics, exposed "
+                       "Supabase/Firebase rules, fakeable Stripe webhooks and secret-shaped "
+                       "values (values never shown). Supplemental FORGE checks are keyword "
+                       "heuristics classified as potential/informational. Neither replaces "
+                       "SAST, dependency scanning, or a security review. No fixes are applied."}
+
+
+# -------------------------------------------------------------------- diff
+def do_diff(root, cfg, snap_a=None, snap_b=None):
+    cur = load_current(root)
+    snaps = list_snapshots(root)
+    if snap_b is None:
+        b = cur
+        b_id = "current"
+    else:
+        b = load_snapshot(root, snap_b)
+        b_id = snap_b
+    if snap_a is None:
+        if b_id == "current":
+            if not snaps:
+                raise ArchError("no snapshots to diff against; run forge-arch snapshot or map", 3)
+            # Latest snapshot may BE the current state (auto-snapshot on
+            # refresh): then diff against the one before it, so the
+            # default actually shows what changed.
+            snap_a = snaps[-1]["id"]
+            if len(snaps) >= 2:
+                try:
+                    latest = load_snapshot(root, snaps[-1]["id"])
+                    if latest.get("generatedAt") == b.get("generatedAt"):
+                        snap_a = snaps[-2]["id"]
+                except ArchError:
+                    pass
+        else:
+            idx = [s["id"] for s in snaps]
+            pos = idx.index(snap_b) if snap_b in idx else -1
+            snap_a = idx[pos - 1] if pos > 0 else snaps[0]["id"]
+    a = load_snapshot(root, snap_a)
+    def paths_of(x):
+        return {f.get("path"): f for f in x.get("files", [])}
+    pa, pb = paths_of(a), paths_of(b)
+    added_f = sorted(set(pb) - set(pa))
+    removed_f = sorted(set(pa) - set(pb))
+    moved = []
+    used = set()
+    for p in list(removed_f):
+        h = (pa[p] or {}).get("hash")
+        for q in added_f:
+            if q not in used and h and (pb[q] or {}).get("hash") == h:
+                moved.append({"from": p, "to": q})
+                used.add(q)
+                break
+    if moved:
+        moved_from = {m["from"] for m in moved}
+        moved_to = {m["to"] for m in moved}
+        removed_f = [p for p in removed_f if p not in moved_from]
+        added_f = [p for p in added_f if p not in moved_to]
+    def route_keys(x):
+        return {(r.get("method"), r.get("path")): r for r in x.get("routes", [])}
+    ra, rb = route_keys(a), route_keys(b)
+    return {"ok": True, "action": "diff", "from": snap_a, "to": b_id,
+            "filesAdded": added_f, "filesRemoved": removed_f, "filesMoved": moved,
+            "routesAdded": sorted(str(k) for k in set(rb) - set(ra)),
+            "routesRemoved": sorted(str(k) for k in set(ra) - set(rb)),
+            "nodeCounts": {"from": len(a.get("nodes", [])), "to": len(b.get("nodes", []))},
+            "linkCounts": {"from": len(a.get("links", [])), "to": len(b.get("links", []))},
+            "healthDelta": {"from": {k: (a.get("health", {}) or {}).get(k) for k in ("high", "medium", "low")},
+                            "to": {k: (b.get("health", {}) or {}).get(k) for k in ("high", "medium", "low")}}}
+
+
+# ------------------------------------------------------------------- cache
+def cache_info(root):
+    sdir = state_dir(root)
+    total = 0
+    snaps = []
+    snap_dir = os.path.join(sdir, "snapshots")
+    if os.path.isdir(snap_dir):
+        for f in sorted(os.listdir(snap_dir)):
+            p = os.path.join(snap_dir, f)
+            if os.path.isfile(p):
+                sz = os.path.getsize(p)
+                total += sz
+                snaps.append({"name": f, "bytes": sz})
+    cur_p = os.path.join(sdir, "current.json")
+    cur_sz = os.path.getsize(cur_p) if os.path.isfile(cur_p) else 0
+    total += cur_sz
+    fp_dir = os.path.join(root, "floorplan")
+    fp_sz = 0
+    if os.path.isdir(fp_dir):
+        for dirpath, _dirs, files in os.walk(fp_dir):
+            for f in files:
+                try:
+                    fp_sz += os.path.getsize(os.path.join(dirpath, f))
+                except OSError:
+                    pass
+    return {"stateDir": sdir, "currentBytes": cur_sz, "snapshotBytes": total - cur_sz,
+            "snapshots": snaps, "snapshotIndex": list_snapshots(root),
+            "floorplanDirBytes": fp_sz, "totalForgeBytes": total,
+            "note": "Floorplan artifacts (incl. index.html) are regenerable; snapshots are "
+                    "the only long-lived FORGE-side history. .cache/worksheets may quote "
+                    "short code excerpts (secrets masked upstream) - do not publish."}
+
+
+def do_cache_evict(root, cfg, keep=None):
+    keep = cfg["snapshotRetention"] if keep is None else keep
+    snaps = list_snapshots(root)
+    sdir = os.path.join(state_dir(root), "snapshots")
+    removed = []
+    while len(snaps) > max(1, keep):
+        old = snaps.pop(0)
+        try:
+            os.remove(os.path.join(sdir, old["id"] + ".json"))
+            removed.append(old["id"])
+        except OSError:
+            pass
+    write_json_atomic(os.path.join(sdir, "index.json"), snaps)
+    return removed
+
+
+# ------------------------------------------------------------------ status
+def do_status(root, cfg):
+    cur = None
+    cur_err = None
+    try:
+        cur = load_current(root)
+    except ArchError as e:
+        cur_err = str(e)
+    graph = load_graph(root)
+    fp_state = "none"
+    if graph:
+        fp_state = "map"
+    elif os.path.isfile(os.path.join(root, "floorplan", "architecture.json")):
+        fp_state = "unbuilt"
+    out = {"ok": True, "action": "status", "root": root, "projectId": project_id(root),
+           "mode": cfg["mode"], "configPath": cfg["_path"], "configPresent": cfg["_present"],
+           "aiEnrichment": cfg["aiEnrichment"],
+           "floorplanState": fp_state, "vendor": vendor_check(vendor_dir()) if vendor_dir() else {"ok": False, "reason": "vendor missing"},
+           "node": node_binary(),
+           "aiTokensUsedByTool": 0,
+           "stateError": cur_err}
+    if cur:
+        out["current"] = summarize(cur)
+        out["stale"] = is_stale(root, cur)
+        out["discovery"] = {"languages": sorted((cur.get("discovery", {}) or {}).get("languages", {}).keys()),
+                            "frameworkHints": [r.get("frameworkHints", []) for r in cur.get("discovery", {}).get("repos", [])],
+                            "hasDocker": cur.get("discovery", {}).get("hasDocker"),
+                            "hasCI": cur.get("discovery", {}).get("hasCI"),
+                            "testFiles": cur.get("discovery", {}).get("testFiles"),
+                            "databasesHint": cur.get("discovery", {}).get("databasesHint", [])[:10]}
+        out["snapshots"] = [s["id"] for s in list_snapshots(root)]
+    return out
+
+
+def do_doctor(root, cfg):
+    checks = []
+    def add(name, status, detail):
+        checks.append({"name": name, "status": status, "detail": detail})
+    node = node_binary()
+    if node:
+        r = subprocess.run([node, "--version"], capture_output=True, text=True, timeout=15)
+        ver = (r.stdout or "").strip().lstrip("v")
+        try:
+            major = int(ver.split(".")[0])
+        except Exception:
+            major = 0
+        add("node>=18", "ok" if major >= 18 else "fail", node + " (" + ver + ")")
+    else:
+        add("node>=18", "fail", "node not found on PATH; Floorplan scripts cannot run (FORGE core tools unaffected)")
+    vdir = vendor_dir()
+    if vdir:
+        vc = vendor_check(vdir)
+        add("floorplan vendor integrity", "ok" if vc["ok"] else "fail",
+            "checked %s files, mismatched/missing %s, pin %s@%s" % (
+                vc.get("checked"), vc.get("mismatchedOrMissing"),
+                vc.get("pinnedVersion"), str(vc.get("pinnedCommit"))[:8]))
+    else:
+        add("floorplan vendor integrity", "fail", "vendor directory not found next to forge-arch")
+    add("python>=3.9", "ok" if sys.version_info >= (3, 9) else "fail", sys.version.split()[0])
+    add("git", "ok" if shutil.which("git") else "warn", shutil.which("git") or "git not found; plain-folder mode only")
+    try:
+        os.makedirs(state_dir(root), exist_ok=True)
+        probe = os.path.join(state_dir(root), ".probe")
+        with open(probe, "w") as fh:
+            fh.write("ok")
+        os.remove(probe)
+        add("state dir writable", "ok", state_dir(root))
+    except OSError as e:
+        add("state dir writable", "fail", type(e).__name__)
+    try:
+        free = shutil.disk_usage(root).free
+        add("disk free >100MB", "ok" if free > 100 * 1024 * 1024 else "warn", str(free // (1024 * 1024)) + " MB free")
+    except OSError:
+        add("disk free >100MB", "warn", "unknown")
+    add("config mode valid", "ok", cfg["mode"])
+    if cfg["_unknownKeys"]:
+        add("config unknown keys", "warn", ",".join(cfg["_unknownKeys"]))
+    for extra in cfg.get("linkedRoots", []) or []:
+        p = extra if os.path.isabs(extra) else os.path.join(root, extra)
+        add("linked root " + str(extra)[:60], "ok" if os.path.isdir(p) else "warn",
+            p if os.path.isdir(p) else "missing; scan the common parent folder to connect repos")
+    fp = os.path.join(root, "floorplan")
+    add("floorplan artifacts", "ok" if os.path.isfile(os.path.join(fp, "graph.json")) else "warn",
+        "map present" if os.path.isfile(os.path.join(fp, "graph.json")) else "no map yet (run forge-arch map)")
+    failed = any(c["status"] == "fail" for c in checks)
+    return {"ok": not failed, "action": "doctor", "root": root, "checks": checks,
+            "degraded": failed,
+            "note": "FORGE remains fully usable without Floorplan; forge-arch commands "
+                    "degrade to the failures above instead of crashing other tools."}
+
+
+# ------------------------------------------------------------------- watch
+def watch_manifest(root, limit=20000):
+    man = {}
+    for rel in iter_candidate_files(root, limit):
+        if rel == "floorplan" or rel.startswith("floorplan/"):
+            continue
+        full = os.path.join(root, rel)
+        if os.path.islink(full):
+            continue
+        try:
+            st = os.stat(full)
+            man[rel] = [st.st_mtime_ns, st.st_size]
+        except OSError:
+            continue
+    return man
+
+
+def do_watch(root, cfg, poll=None, debounce=None, max_cycles=None):
+    if cfg["mode"] != "live":
+        raise ArchError("watch is Live mode only; set mode=live in .forge-arch.json first (never auto-started)", 3)
+    gate_mode(cfg, "watch")
+    poll = poll or cfg["watchPollSeconds"]
+    debounce = cfg["watchDebounceSeconds"] if debounce is None else debounce
+    manifest = watch_manifest(root)
+    print("forge-arch watch: %d files tracked, poll %ss debounce %ss (Ctrl-C to stop)" % (
+        len(manifest), poll, debounce), flush=True)
+    cycles = 0
+    try:
+        while True:
+            cycles += 1
+            if max_cycles and cycles > max_cycles:
+                break
+            time.sleep(poll)
+            new_man = watch_manifest(root)
+            changed = sorted(p for p in set(new_man) | set(manifest)
+                               if new_man.get(p) != manifest.get(p))
+            if not changed:
+                continue
+            # debounce: wait for quiet
+            last = time.time()
+            while time.time() - last < debounce:
+                time.sleep(min(0.5, max(0.05, debounce / 4)))
+                cur_man = watch_manifest(root)
+                if cur_man != new_man:
+                    new_man = cur_man
+                    changed = sorted(p for p in set(new_man) | set(manifest)
+                                       if new_man.get(p) != manifest.get(p))
+                    last = time.time()
+            manifest = new_man
+            try:
+                res = do_refresh(root, cfg)
+                evt = {"event": "refresh", "changed": changed[:50], "changedCount": len(changed),
+                       "next": [n.get("code") for n in res.get("next", [])]}
+            except ArchError as e:
+                evt = {"event": "refresh-failed", "changedCount": len(changed), "error": str(e)[:300]}
+            print(json.dumps(evt, sort_keys=True), flush=True)
+    except KeyboardInterrupt:
+        print("forge-arch watch stopped", flush=True)
+    return {"ok": True, "action": "watch", "cycles": cycles}
+
+
+# ------------------------------------------------------------------- bench
+def _child_rss_mb():
+    try:
+        ru = resource.getrusage(resource.RUSAGE_CHILDREN)
+        return ru.ru_maxrss / 1024.0  # Linux KB -> MB
+    except Exception:
+        return 0.0
+
+
+def do_bench(root, cfg):
+    gate_mode(cfg, "bench")
+    node = node_binary()
+    vdir = vendor_dir()
+    if not node or not vdir:
+        raise ArchError("bench needs node + vendored Floorplan", 5)
+    bench_dir = os.path.join(state_dir(root), "bench")
+    shutil.rmtree(bench_dir, ignore_errors=True)
+    os.makedirs(os.path.join(bench_dir, ".cache"), exist_ok=True)
+    env = dict(os.environ, FLOORPLAN_UNATTENDED="1", FLOORPLAN_AGENT="none")
+    def timed(argv):
+        t0 = time.time()
+        r = subprocess.run(argv, capture_output=True, text=True, timeout=cfg["upstreamTimeoutSeconds"], env=env)
+        # RUSAGE_CHILDREN ru_maxrss is the cumulative peak over all waited-for
+        # children this process; report it as-is (not a per-call delta).
+        return {"seconds": round(time.time() - t0, 3), "exit": r.returncode,
+                "childPeakRssMB": round(_child_rss_mb(), 1)}
+    scan_out = os.path.join(bench_dir, ".cache", "scan.json")
+    s1 = timed([node, os.path.join(vdir, "scripts", "scan.mjs"), root,
+                "--out", scan_out, "--max-file-kb", str(cfg["maxScanFileKB"]), "--json", "--unattended"])
+    scan = read_json(scan_out, {}) or {}
+    arch = generate_architecture(root, scan, cfg) if scan else {}
+    arch_path = os.path.join(bench_dir, "architecture.json")
+    if arch:
+        write_json_atomic(arch_path, arch)
+    b1 = timed([node, os.path.join(vdir, "scripts", "build.mjs"), root,
+                "--scan", scan_out, "--arch", arch_path, "--out", bench_dir, "--json", "--unattended"])
+    s2 = timed([node, os.path.join(vdir, "scripts", "scan.mjs"), root,
+                "--out", scan_out, "--max-file-kb", str(cfg["maxScanFileKB"]), "--json", "--unattended"])
+    b2 = timed([node, os.path.join(vdir, "scripts", "build.mjs"), root,
+                "--scan", scan_out, "--arch", arch_path, "--out", bench_dir, "--check", "--json", "--unattended"])
+    incremental = None
+    if os.path.isfile(os.path.join(root, "floorplan", "graph.json")):
+        t0 = time.time()
+        res, _rc = run_upstream("refresh.mjs", root, [], cfg)
+        incremental = {"seconds": round(time.time() - t0, 3), "changes": res.get("changes"),
+                       "next": [n.get("code") for n in (res.get("next") or [])]}
+        # keep FORGE state consistent with the refreshed upstream artifacts
+        try:
+            cur = derive_current(root, cfg, upstream_health=(res.get("build", {}) or {}).get("health"))
+            save_current(root, cur)
+        except ArchError:
+            pass
+    incremental_nochange = None
+    if incremental is not None:
+        t0 = time.time()
+        try:
+            res2 = do_refresh(root, cfg)
+            incremental_nochange = {"seconds": round(time.time() - t0, 3),
+                                    "fastPath": res2.get("fastPath")}
+        except ArchError as e:
+            incremental_nochange = {"error": str(e)[:200]}
+    counts = scan.get("counts", {}) if isinstance(scan, dict) else {}
+    return {"ok": True, "action": "bench", "root": root,
+            "files": counts.get("files", len(scan.get("files", [])) if isinstance(scan, dict) else None),
+            "routes": counts.get("routes", len(scan.get("routes", [])) if isinstance(scan, dict) else None),
+            "httpMatches": counts.get("httpMatches", len(scan.get("http", [])) if isinstance(scan, dict) else None),
+            "cold": {"scan": s1, "build": b1},
+            "warm": {"scan": s2, "buildCheck": b2},
+            "incrementalRefresh": incremental,
+            "incrementalNoChangeFastPath": incremental_nochange,
+            "aiTokensUsedByTool": 0,
+            "note": "Bench writes only under the FORGE state bench/ dir, except the optional "
+                    "real refresh which updates <root>/floorplan/ exactly like `forge-arch refresh`."}
+
+
+# --------------------------------------------------------------- dashboard
+def do_dashboard(root, cfg):
+    serve = os.path.join(root, "floorplan", "serve.mjs")
+    if not os.path.isfile(serve):
+        raise ArchError("no built dashboard; run forge-arch map first", 3)
+    node = node_binary()
+    if not node:
+        raise ArchError("node not found; cannot start dashboard (static alternative: open floorplan/index.html)", 5)
+    print("forge-arch dashboard: starting Floorplan server (127.0.0.1 only, Ctrl-C to stop)")
+    print("note: the map's Ask bar is user-initiated only; FORGE automation never calls it.")
+    try:
+        r = subprocess.run([node, serve], cwd=root)
+        return {"ok": r.returncode == 0, "action": "dashboard", "exit": r.returncode}
+    except KeyboardInterrupt:
+        return {"ok": True, "action": "dashboard", "exit": 0, "stopped": True}
+
+
+# --------------------------------------------------------------------- cli
+USAGE = """forge-arch - dynamic codebase intelligence (deterministic Floorplan adapter)
+
+usage: forge-arch <command> [options]
+  status [--json]                      mode, freshness, discovery, vendor/node state
+  map [--force] [--json]               full deterministic map (scan+generate architecture+build)
+  refresh [--json]                     incremental refresh via Floorplan fingerprints
+  build [--json]                       rebuild after hand/AI edits to architecture/descriptions
+  describe [--json]                    stage AI descriptions (worksheets; tool calls no model)
+  query <terms...> [--depth N] [--budget-bytes N] [--json]
+  impact [--against REF|branch:NAME] [--files a,b] [--json]
+  trace <feature words...> [--budget-bytes N] [--json]
+  health [--refresh] [--json]          redacted security health (upstream + supplemental)
+  diff [--snap A] [--snap B] [--json]  compare snapshots (default: latest vs current)
+  snapshot [--label X] [--json]
+  cache [--evict] [--keep N] [--json]
+  doctor [--json]
+  dashboard                            serve map on 127.0.0.1 (foreground)
+  watch [--json]                       Live mode foreground watcher (mode=live only)
+  mode [disabled|manual|smart|live]    show/set operating mode
+  config [--json]                      effective configuration
+  bench [--json]                       cold/warm/incremental timings (real measurement)
+  vendor-check [--json]                verify vendored Floorplan vs provenance digests
+
+common: --root DIR (default cwd)  exit: 0 ok 1 no-results 2 usage 3 policy/corrupt 4 lock 5 upstream
+"""
+
+
+def parse_common(argv):
+    root = None
+    rest = []
+    i = 0
+    while i < len(argv):
+        a = argv[i]
+        if a == "--root" and i + 1 < len(argv):
+            root = argv[i + 1]
+            i += 2
+        elif a.startswith("--root="):
+            root = a.split("=", 1)[1]
+            i += 1
+        else:
+            rest.append(a)
+            i += 1
+    return root, rest
+
+
+def opt_value(args, name):
+    if name in args:
+        i = args.index(name)
+        if i + 1 < len(args):
+            return args[i + 1]
+    prefix = name + "="
+    for a in args:
+        if a.startswith(prefix):
+            return a.split("=", 1)[1]
+    return None
+
+
+def main(argv):
+    if not argv or argv[0] in ("-h", "--help", "help"):
+        print(USAGE)
+        return 0 if argv else 2
+    cmd = argv[0]
+    root_value, args = parse_common(argv[1:])
+    as_json = "--json" in args
+    try:
+        root = resolve_root(root_value)
+        cfg = load_config(root)
+        if cmd == "status":
+            out = do_status(root, cfg)
+            emit(out, as_json, "mode=%s floorplan=%s stale=%s tokens(tool)=0\n%s" % (
+                out["mode"], out["floorplanState"],
+                (out.get("stale") or {}).get("stale"),
+                json.dumps(out.get("current", {}), sort_keys=True)[:400]))
+            return 0
+        if cmd == "config":
+            shown = {k: v for k, v in cfg.items() if not k.startswith("_")}
+            shown["_present"] = cfg["_present"]
+            shown["_unknownKeys"] = cfg["_unknownKeys"]
+            emit({"ok": True, "action": "config", "root": root, "configPath": cfg["_path"], "config": shown},
+                 as_json, json.dumps(shown, indent=2, sort_keys=True))
+            return 0
+        if cmd == "mode":
+            want = next((a for a in args if a in MODES), None)
+            if want:
+                if cfg["mode"] == "live" and want != "live":
+                    pass
+                save_mode(root, cfg, want)
+                cfg = load_config(root)
+            emit({"ok": True, "action": "mode", "mode": cfg["mode"], "configPath": cfg["_path"]},
+                 as_json, "mode=" + cfg["mode"])
+            return 0
+        if cmd == "vendor-check":
+            vdir = vendor_dir()
+            out = {"ok": bool(vdir and vendor_check(vdir)["ok"]), "action": "vendor-check",
+                   "vendorDir": vdir, "check": vendor_check(vdir) if vdir else None}
+            emit(out, as_json, "vendor ok=%s checked=%s" % (out["ok"], (out.get("check") or {}).get("checked")))
+            return 0 if out["ok"] else 3
+        if cmd == "map":
+            out = do_map(root, cfg, force="--force" in args)
+            emit(out, as_json, "map ok snapshot=%s files=%s duration=%ss" % (
+                out.get("snapshot"), (out.get("files") or {}).get("total"), out.get("durationSeconds")))
+            return 0
+        if cmd == "refresh":
+            out = do_refresh(root, cfg)
+            emit(out, as_json, "refresh ok changes=%s next=%s" % (
+                json.dumps(out.get("changes")), [n.get("code") for n in out.get("next", [])]))
+            return 0
+        if cmd == "build":
+            out = do_build(root, cfg)
+            emit(out, as_json, "build ok descriptions=%s" % json.dumps(out.get("descriptions")))
+            return 0
+        if cmd == "describe":
+            gate_mode(cfg, "describe")
+            if not cfg["aiEnrichment"]:
+                raise ArchError("AI enrichment is disabled (config aiEnrichment=false); "
+                                "set it true in .forge-arch.json to stage descriptions via the running session", 3)
+            lock = Lock(root).acquire()
+            try:
+                res, _rc = run_upstream("describe.mjs", root, [], cfg)
+            finally:
+                lock.release()
+            out = {"ok": res.get("ok", False), "action": "describe", "result": res,
+                   "instructions": "Fill each worksheet's descriptions file in THIS session "
+                                   "(read worksheet, write names/descriptions JSON), then run: forge-arch build",
+                   "toolInvokedModel": False}
+            emit(out, as_json, "describe ok=%s worksheets=%s (fill in-session, then forge-arch build)" % (
+                out["ok"], (res.get("totals") or {}).get("worksheets")))
+            return 0 if out["ok"] else 5
+        if cmd == "query":
+            terms = [a for a in args if not a.startswith("-")]
+            dv = opt_value(args, "--depth")
+            bv = opt_value(args, "--budget-bytes")
+            out = do_query(root, cfg, terms,
+                           budget=int(bv) if bv else None,
+                           depth=int(dv) if dv else 2)
+            emit(out, as_json, out["pack"])
+            return 0
+        if cmd == "impact":
+            against = opt_value(args, "--against")
+            files_arg = opt_value(args, "--files")
+            explicit = [p.strip() for p in files_arg.split(",") if p.strip()] if files_arg else None
+            out = do_impact(root, cfg, against=against, explicit=explicit)
+            emit(out, as_json, "impact changed=%d direct=%d indirect=%d inferred=%d tests=%d\n%s" % (
+                len(out["changedFiles"]), len(out["directDependentsVerified"]),
+                len(out["indirectDependentsVerified"]), len(out["sameNodeUnverifiedInferred"]),
+                len(out["recommendedVerificationTargets"]),
+                "\n".join(out["compatibilityConcerns"])))
+            return 0
+        if cmd == "trace":
+            terms = [a for a in args if not a.startswith("-")]
+            bv = opt_value(args, "--budget-bytes")
+            out = do_trace(root, cfg, terms, budget=int(bv) if bv else None)
+            emit(out, as_json, out["pack"])
+            return 0
+        if cmd == "health":
+            out = do_health(root, cfg, refresh="--refresh" in args)
+            emit(out, as_json, "health floorplan=%s supplemental=%d (values withheld)\n%s" % (
+                json.dumps({k: out["floorplanHealth"].get(k) for k in ("high", "medium", "low")}),
+                out["supplementalCount"],
+                "\n".join("- [%s:%s] %s:%s %s" % (f["severity"], f["classification"], f["path"], f["line"], f["kind"])
+                          for f in out["supplementalFindings"][:20])))
+            return 0
+        if cmd == "diff":
+            out = do_diff(root, cfg, snap_a=opt_value(args, "--snap-a") or opt_value(args, "--from"),
+                          snap_b=opt_value(args, "--snap-b") or opt_value(args, "--to") or opt_value(args, "--snap"))
+            emit(out, as_json, "diff %s..%s added=%d removed=%d moved=%d routes+%d/-%d" % (
+                out["from"], out["to"], len(out["filesAdded"]), len(out["filesRemoved"]),
+                len(out["filesMoved"]), len(out["routesAdded"]), len(out["routesRemoved"])))
+            return 0
+        if cmd == "snapshot":
+            cur = load_current(root)
+            sid = snapshot(root, cur, opt_value(args, "--label") or "manual")
+            emit({"ok": True, "action": "snapshot", "id": sid}, as_json, "snapshot " + sid)
+            return 0
+        if cmd == "cache":
+            if "--evict" in args:
+                kv = opt_value(args, "--keep")
+                removed = do_cache_evict(root, cfg, keep=int(kv) if kv else None)
+                info = cache_info(root)
+                info.update({"ok": True, "action": "cache", "evicted": removed})
+                emit(info, as_json, "cache evicted=%s total-forge=%sB floorplan=%sB" % (
+                    removed, info["totalForgeBytes"], info["floorplanDirBytes"]))
+                return 0
+            info = cache_info(root)
+            info.update({"ok": True, "action": "cache"})
+            emit(info, as_json, "cache state=%sB snapshots=%d floorplan=%sB" % (
+                info["totalForgeBytes"], len(info["snapshots"]), info["floorplanDirBytes"]))
+            return 0
+        if cmd == "doctor":
+            out = do_doctor(root, cfg)
+            emit(out, as_json, "\n".join("%s [%s] %s" % (c["name"], c["status"], c["detail"]) for c in out["checks"]))
+            return 0 if out["ok"] else 3
+        if cmd == "bench":
+            out = do_bench(root, cfg)
+            emit(out, as_json, "bench cold scan=%ss build=%ss | warm scan=%ss | incremental=%s" % (
+                out["cold"]["scan"]["seconds"], out["cold"]["build"]["seconds"],
+                out["warm"]["scan"]["seconds"],
+                (out.get("incrementalRefresh") or {}).get("seconds")))
+            return 0
+        if cmd == "dashboard":
+            out = do_dashboard(root, cfg)
+            if as_json:
+                print(json.dumps(out, sort_keys=True))
+            return 0 if out.get("ok") else 5
+        if cmd == "watch":
+            pv = opt_value(args, "--poll-seconds")
+            dv2 = opt_value(args, "--debounce-seconds")
+            mc = opt_value(args, "--max-cycles")
+            out = do_watch(root, cfg,
+                           poll=int(pv) if pv else None,
+                           debounce=int(dv2) if dv2 else None,
+                           max_cycles=int(mc) if mc else None)
+            if as_json:
+                print(json.dumps(out, sort_keys=True))
+            return 0
+        print("forge-arch: unknown command: " + cmd + "\n\n" + USAGE, file=sys.stderr)
+        return 2
+    except ArchError as e:
+        if as_json:
+            print(json.dumps({"ok": False, "error": str(e), "exit": e.code}, sort_keys=True))
+        else:
+            print("forge-arch: " + str(e), file=sys.stderr)
+        return e.code
+    except BrokenPipeError:
+        return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))
