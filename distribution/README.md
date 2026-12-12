@@ -14,7 +14,11 @@ validate it in isolation with:
 - agents/forge.md - sanitized primary agent (least-privilege profile)
 - agents/specialists/ - 15 domain specialists (subagents, recursion denied)
 - agents/workers/ - 2 generic workers (read-only explorer, bounded implementer)
-- skills/ - 12 original FORGE skills (see docs/skills-provenance.md)
+- skills/ - 13 original FORGE skills (see docs/skills-provenance.md)
+- commands/ - /workflow plus the /forge-* codebase-intelligence commands
+  (forge-map, forge-refresh, forge-health, forge-impact, forge-trace,
+  forge-architecture, forge-intelligence, forge-diff, forge-cache,
+  forge-doctor), each delegating to forge-arch
 - opencode.json.example - provider-independent template: no API keys, no
   provider/model pins, no account identifiers. Users keep their own
   existing OpenCode provider configuration and simply add the agents;
